@@ -1,0 +1,498 @@
+"""GUI layer tests without a display: controller.py for real, the tk views against fake
+tkinter modules (MagicMock widgets + real-valued Variables). Run: python3 -I tests/test_gui_smoke.py"""
+import json, os, shutil, sys, tempfile, threading, time, types
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+T = tempfile.mkdtemp(prefix="gipsl-gui-")
+os.environ["GIPSL_CONFIG_DIR"] = os.path.join(T, "cfg")
+os.environ["GIPSL_DATA_DIR"] = os.path.join(T, "data")
+os.environ["GIPSL_NO_GM_SEED"] = "1"
+
+from gipsl import common
+from gipsl.common import LauncherError, die, log
+from gipsl.settings import Settings
+from gipsl.controller import Controller, Job, LogTail
+
+ok = fail = 0
+
+
+def check(name, cond):
+    global ok, fail
+    print(("PASS " if cond else "FAIL ") + name, flush=True)
+    ok, fail = ok + bool(cond), fail + (not cond)
+
+
+def drain(job, timeout=10):
+    job.wait(timeout)
+    return job.poll()
+
+
+# ================================================================= Job runner
+j = Job("ok", lambda x: (log("hello"), common.progress(5, 10, "half"), x * 2)[-1], 21).start()
+ev = drain(j)
+check("job success: result + ok", j.ok is True and j.result == 42)
+check("job log + progress + done events", ("log", "hello") in ev and ("progress", 5, 10, "half") in ev
+      and ev[-1][0] == "done" and ev[-1][1] is True)
+j = Job("bad", lambda: die("broken thing")).start()
+ev = drain(j)
+check("job LauncherError -> failure with message", j.ok is False and ev[-1][1] is False
+      and "broken thing" in ev[-1][2])
+j = Job("exit", lambda: sys.exit(3)).start()
+ev = drain(j)
+check("job SystemExit(3) -> failure", j.ok is False and "exit 3" in ev[-1][2])
+j = Job("boom", lambda: 1 / 0).start()
+ev = drain(j)
+check("job unexpected exception reported, not swallowed", j.ok is False and "ZeroDivisionError" in ev[-1][2])
+check("ctx cleared on the main thread", common.ctx() is None)
+
+
+def wants_confirm():
+    return "yes" if common.confirm("Run these build steps?", False, "step 1\nstep 2") else "no"
+
+
+for answer in (True, False):
+    j = Job("confirm", wants_confirm).start()
+    req = None
+    end = time.time() + 5
+    while req is None and time.time() < end:
+        for e in j.poll():
+            if e[0] == "confirm":
+                req = e[1]
+        time.sleep(0.02)
+    check(f"confirm request reaches the GUI with details verbatim ({answer})",
+          req is not None and req.details == "step 1\nstep 2" and req.title.startswith("Run these"))
+    Job.answer(req, answer)
+    drain(j)
+    check(f"confirm answer {answer} returned to the worker", j.result == ("yes" if answer else "no"))
+
+
+def slow():
+    for _ in range(200):
+        common.check_cancel()
+        time.sleep(0.02)
+    return "finished"
+
+
+j = Job("slow", slow).start()
+time.sleep(0.1)
+j.cancel()
+ev = drain(j)
+check("cancel stops a job (check_cancel)", j.ok is False and "cancelled" in ev[-1][2])
+j = Job("confirm-cancel", wants_confirm).start()
+time.sleep(0.1)
+j.cancel()
+drain(j)
+check("cancel while waiting for a confirm answers No", j.result == "no")
+# a cancelled job kills its child process
+j = Job("child", lambda: common.stream_run([sys.executable, "-c", "import time; time.sleep(30)"])).start()
+time.sleep(0.5)
+t0 = time.time()
+j.cancel()
+drain(j, 20)
+check("cancel kills the job's child process", j.ok is False and time.time() - t0 < 15)
+
+# ================================================================= LogTail
+lf = os.path.join(T, "server.log")
+with open(lf, "w") as fh:
+    fh.write("boot\n[INFO] SEND: PingRsp\n[INFO] RECV: PingReq\nready\npart")
+tail = LogTail(lf, hide_packets=True)
+check("tail filters SEND:/RECV:", tail.read_new() == ["boot", "ready"])
+check("partial line held back", tail.read_new() == [])
+with open(lf, "a") as fh:
+    fh.write("ial line\nmore\n")
+check("partial completed + new line", tail.read_new() == ["partial line", "more"])
+tail.hide_packets = False
+check("toggle shows packet lines from history", "[INFO] SEND: PingRsp" in tail.lines()
+      and len(tail.lines()) == 6)
+tail.hide_packets = True
+os.replace(lf, lf + ".1")                       # rotation (new inode)
+with open(lf, "w") as fh:
+    fh.write("after rotation\n")
+check("rotation detected", tail.read_new() == ["after rotation"])
+with open(lf, "w") as fh:                       # truncation, same inode
+    fh.write("x\n")
+check("truncation detected", tail.read_new() == ["x"])
+check("missing file -> no lines", LogTail(os.path.join(T, "nope.log")).read_new() == [])
+
+# ================================================================= Controller data helpers
+st = Settings()
+c = Controller(st)
+os.makedirs(os.path.dirname(c.official_cache_file()), exist_ok=True)
+with open(c.official_cache_file(), "w") as fh:
+    json.dump({"ts": time.time() - 3600, "versions": ["6.9.0", "7.0.0", "7.1.0"], "source": "HoYo CDN"}, fh)
+st.add_mirror("http://127.0.0.1:9/m/", "home")
+st.set_mirror_versions("http://127.0.0.1:9/m/", [
+    {"version": "7.0.0", "url": "http://127.0.0.1:9/m/7.0.0/", "languages": ["English"], "total_size": 5}])
+ents = c.version_entries()
+labels = [e["label"] for e in ents]
+check("version entries labelled by source, official newest first",
+      labels == ["7.1.0  (official)", "7.0.0  (official)", "6.9.0  (official)", "7.0.0  (mirror: home)"])
+check("mirror entry carries its version-folder URL + languages",
+      ents[-1]["url"] == "http://127.0.0.1:9/m/7.0.0/" and ents[-1]["languages"] == ["English"])
+check("cached official list read without network", c.cached_official_versions()[0] == ["6.9.0", "7.0.0", "7.1.0"])
+
+check("default dispatch entry without patch sources", c.dispatch_entries() == ["http://127.0.0.1:8088"])
+check("add_dispatch normalizes host:port", c.add_dispatch("example.org:8443") == "http://example.org:8443")
+c.add_dispatch("https://game.example.org:443/")
+try:
+    c.add_dispatch("not a url")
+    bad = False
+except LauncherError:
+    bad = True
+check("add_dispatch rejects garbage", bad)
+st.put_patch("p1", {"id": "p1", "name": "P1", "url": "https://x/y", "ref": None, "commit": "a" * 40,
+                    "status": "installed", "client_versions": ["7.0.0"], "cfg_schema": 1,
+                    "fingerprints": {}, "dispatch_default": "http://127.0.0.1:8088",
+                    "has_server": True, "server_id": None, "patchset": {}})
+check("patch source's dispatch_default first, then saved entries",
+      c.dispatch_entries("p1") == ["http://127.0.0.1:8088", "http://example.org:8443",
+                                   "https://game.example.org:443"])
+st2 = Settings()
+check("dispatch entries persisted", st2["dispatch_entries"] == ["http://example.org:8443",
+                                                                 "https://game.example.org:443"])
+c.remove_dispatch("http://example.org:8443")
+check("remove_dispatch persisted", Settings()["dispatch_entries"] == ["https://game.example.org:443"])
+
+# a fake installed game in the library
+g = os.path.join(st.library, "7.0.0")
+os.makedirs(os.path.join(g, "GenshinImpact_Data"))
+open(os.path.join(g, "GenshinImpact.exe"), "wb").close()
+with open(os.path.join(g, "config.ini"), "w") as fh:
+    fh.write("[general]\ngame_version=7.0.0\n")
+check("installed() sees the library version", [e["version"] for e in c.installed()] == ["7.0.0"])
+pf = c.patches_for("7.0.0")
+check("patches_for: schema-1 source compatible by version", pf and pf[0]["id"] == "p1" and pf[0]["ok"] is True)
+st.put_patch("p2", dict(st.get_patch("p1"), id="p2", client_versions=["6.9.0"]))
+pf = {p["id"]: p for p in c.patches_for("7.0.0")}
+check("patches_for: version mismatch -> incompatible", pf["p2"]["ok"] is False)
+check("server log tail path per local server", c.server_log_tail("s1").path.endswith(
+    os.path.join("servers", "s1", "logs", "server.log")))
+c.set_log_filter(False)
+check("log filter setting persisted", Settings()["server_log_filter"] is False)
+c.set_linux("/opt/runner", "")
+c.set_tls(False, "/x/ca.pem")
+s3 = Settings()
+check("linux + tls settings persisted", s3["linux"]["runner"] == "/opt/runner" and s3["tls_verify"] is False
+      and s3["tls_cafile"] == "/x/ca.pem")
+try:
+    c.add_extra_game(T)
+    bad = False
+except LauncherError:
+    bad = True
+check("extra game dir must hold GenshinImpact.exe", bad)
+g2 = os.path.join(T, "elsewhere", "Genshin Impact Game")
+os.makedirs(g2)
+open(os.path.join(g2, "GenshinImpact.exe"), "wb").close()
+c.add_extra_game(g2, "6.9.0")
+check("existing install registered in place with its version",
+      ("6.9.0", g2) in [(e["version"], e["path"]) for e in c.installed()] and c.extra_games() == [(g2, "6.9.0")])
+c.remove_extra_game(g2)
+check("existing install forgotten (files kept)", c.extra_games() == [] and os.path.isdir(g2))
+check("server status of a never-started server", c.server_status("s1") == {"running": False, "pid": None})
+try:
+    c.send_command("s1", "help")
+    bad = False
+except LauncherError:
+    bad = True
+check("console send without a running server -> clear error", bad)
+
+# existing local server (no repo URL) + dependencies
+sdir = os.path.join(T, "my server")
+os.makedirs(os.path.join(sdir, "resources"))
+open(os.path.join(sdir, "LunaGC-7.0.jar"), "wb").close()
+with open(os.path.join(sdir, "config.json"), "w") as fh:
+    json.dump({"server": {"http": {"bindPort": 18999}}}, fh)
+lp = c.server_add_existing(sdir, "Mine", java="21")
+rec = st.get_server(lp)
+check("server_add_existing: no repo, used in place, ready immediately",
+      rec["dir"] == sdir and rec["kind"] == "existing" and rec["status"] == "ready"
+      and [r[0] for r in c.server_rows()] == [lp])
+check("needed_java from local servers", c.needed_java() == 21)
+check("launch offer: local default + stopped local server -> offered (p1 not linked: the only server)",
+      c.launch_offer("p1", "http://127.0.0.1:8088") == lp if not common.port_up("127.0.0.1:8088") else True)
+check("launch offer: remote address -> never", c.launch_offer("p1", "https://example.org:443") is None)
+rep = c.deps_report()
+check("deps_report rows (name, ok, detail, hint)", rep and all(len(r) == 4 for r in rep))
+j = Job("deps", c.deps_install).start()
+end = time.time() + 120
+asked = 0
+while j.running and time.time() < end:
+    for e in j.poll():
+        if e[0] == "confirm":
+            asked += 1
+            Job.answer(e[1], False)          # decline every install offer
+    time.sleep(0.05)
+print(f"  (deps offers declined: {asked}; missing here: "
+      f"{[r[0] for r in c.deps_report() if not r[1]]})")
+check("deps_install job finishes (offers only what is missing)", not j.running)
+
+
+def two_confirms():
+    a = common.confirm("first?", False, "cmd one")
+    b = common.confirm("second?", False, "cmd two")
+    return (a, b)
+
+
+j = Job("two", two_confirms).start()
+seen = []
+end = time.time() + 5
+while j.running and time.time() < end:
+    for e in j.poll():
+        if e[0] == "confirm":
+            seen.append(e[1].details)
+            Job.answer(e[1], e[1].details == "cmd two")
+    time.sleep(0.02)
+check("sequential confirms in one job, each answered", seen == ["cmd one", "cmd two"]
+      and j.result == (False, True))
+
+# console send round trip through the real ConsoleServer
+from gipsl.server import ConsoleServer
+got = []
+cs = ConsoleServer(c.server_logs(lp) if os.makedirs(c.server_logs(lp), exist_ok=True) is None else "",
+                   lambda cmd: got.append(cmd) or True)
+try:
+    check("console send via controller", c.send_command(lp, "  list uid  ") == "ok" and got == ["list uid"])
+finally:
+    cs.close()
+
+# ================================================================= tk views on fake modules
+class Var:
+    def __init__(self, master=None, value=None, name=None):
+        self._v = value
+
+    def get(self):
+        return self._v
+
+    def set(self, v):
+        self._v = v
+
+
+class StringVar(Var):
+    def __init__(self, master=None, value="", name=None):
+        super().__init__(master, value, name)
+
+
+class BooleanVar(Var):
+    def __init__(self, master=None, value=False, name=None):
+        super().__init__(master, value, name)
+
+
+def widget(*a, **k):
+    w = mock.MagicMock()
+    w.get_children.return_value = ()
+    w.selection.return_value = ()
+    w.curselection.return_value = ()
+    w.yview.return_value = (0.0, 1.0)
+    w.insert.side_effect = lambda *a, **k: k.get("iid") or f"I{id(a)}"
+    return w
+
+
+class Base:                                # LogPane subclasses ttk.Frame
+    def __init__(self, *a, **k):
+        pass
+
+    def __getattr__(self, n):
+        return mock.MagicMock()
+
+
+tkm = types.ModuleType("tkinter")
+for n in ("Tk", "Toplevel", "Text", "Listbox", "Canvas", "Menu"):
+    setattr(tkm, n, widget)
+tkm.StringVar, tkm.BooleanVar, tkm.IntVar = StringVar, BooleanVar, Var
+tkm.TclError = type("TclError", (Exception,), {})
+tkm.END = "end"
+ttkm = types.ModuleType("tkinter.ttk")
+for n in ("Button", "Entry", "Combobox", "Checkbutton", "Treeview", "Scrollbar",
+          "Progressbar", "Notebook", "PanedWindow", "LabelFrame", "Style"):
+    setattr(ttkm, n, widget)
+ttkm.Frame = type("Frame", (Base,), {})
+ttkm.Label = type("Label", (Base,), {})         # subclassed by WrapLabel
+fontm = types.ModuleType("tkinter.font")
+fontm.nametofont = widget
+fontm.Font = widget
+answers = {"yes": True}
+mb = types.ModuleType("tkinter.messagebox")
+mb.showerror = mock.MagicMock()
+mb.showinfo = mock.MagicMock()
+mb.askyesno = lambda *a, **k: answers["yes"]
+fd = types.ModuleType("tkinter.filedialog")
+fd.askdirectory = lambda *a, **k: ""
+fd.askopenfilename = lambda *a, **k: ""
+fd.asksaveasfilename = lambda *a, **k: ""
+sd = types.ModuleType("tkinter.simpledialog")
+sd.askstring = lambda *a, **k: None
+tkm.ttk, tkm.messagebox, tkm.filedialog, tkm.simpledialog, tkm.font = ttkm, mb, fd, sd, fontm
+sys.modules.update({"tkinter": tkm, "tkinter.ttk": ttkm, "tkinter.messagebox": mb,
+                    "tkinter.filedialog": fd, "tkinter.simpledialog": sd, "tkinter.font": fontm})
+
+from gipsl.gui import app as gapp, gui_available
+root = widget()
+root.winfo_screenwidth.return_value = 1920
+root.winfo_screenheight.return_value = 1080
+st.update(window={"geometry": "1100x760+5000+40", "log_height": 0})   # off-screen x: clamped
+st.update(background={"mode": "none", "custom": ""})          # no network from this test
+try:
+    a = gapp.App(root, st)
+    built = True
+except Exception as e:
+    import traceback; traceback.print_exc()
+    built = False
+check("App builds with all five tabs (Patches replaces Servers)",
+      built and list(a.tabs) == ["play", "library", "patches", "local", "settings"])
+if built:
+    play, lib, srv, loc, sett = (a.tabs[k] for k in ("play", "library", "patches", "local", "settings"))
+    titles = [cl[1].get("text") for cl in a.nb.add.call_args_list]
+    check("tab titles: Play, Game library, Patches, Local server, Settings",
+          titles == ["Play", "Game library", "Patches", "Local server", "Settings"])
+    geo = [cl[0][0] for cl in root.geometry.call_args_list if cl[0]]
+    check("Window: remembered size restored, position clamped onto the screen",
+          geo and geo[-1] == "1100x760+820+40")
+    check("Play: empty-state hints hidden when there are versions/profiles",
+          play.ver_hint.visible is False and play.prof_hint.visible is False)
+    check("Patches: version hint hidden when a game is installed", srv._hint_shown is False)
+    end = time.time() + 10
+    while a._bg_result is None and time.time() < end:
+        time.sleep(0.02)
+    a._apply_background()
+    check("Background worker result applied (mode none -> default palette, no image)",
+          a.bg_state["note"] == "off" and play.bg_image is None and a.palette)
+    sett.bg_mode.set("Official launcher art (cached weekly)")
+    with mock.patch.object(a, "load_background") as lb:
+        sett.on_bg_mode()
+    check("Settings: background mode persisted + reload requested",
+          Settings()["background"]["mode"] == "official" and lb.called)
+    st.update(background={"mode": "none", "custom": ""})
+    check("Play: installed version preselected", play.version.get() == "7.0.0")
+    check("Play: compatible patch preselected", play.selected_profile() in ("p1", "p2"))
+    check("Play: server address explained (local default + stopped local server offered)",
+          "Launch offers to start it" in play.disp_text.get() or common.port_up("127.0.0.1:8088"))
+    play.profile.set([x for x in play.prof_cb.configure.call_args[1]["values"] if "[p1]" in x][0])
+    play.on_profile()
+    check("Play: compat text for p1", play.compat_text.get().startswith("Compatible"))
+    play.dispatch.set("127.0.0.1:18099")
+    play.add_dispatch()
+    check("Play: Save entry stores + normalizes the dispatch", "http://127.0.0.1:18099" in st["dispatch_entries"]
+          and play.dispatch.get() == "http://127.0.0.1:18099")
+    play.remove_dispatch()
+    check("Play: Remove entry", "http://127.0.0.1:18099" not in st["dispatch_entries"])
+    play.tick()
+    lib.refresh()
+    check("Library: version entries in the combobox", lib.entry.get() == "7.1.0  (official)")
+    lib._selected_game()                      # nothing selected -> error dialog, no crash
+    check("Library: no selection -> error shown", mb.showerror.called)
+    srv.refresh()
+    check("Patches: version list", srv.version.get() == "7.0.0")
+    srv.tree.insert.reset_mock()
+    srv.refresh()
+    vals = [cl[1]["values"] for cl in srv.tree.insert.call_args_list]
+    check("Patches: patch sources listed (no servers mixed in)", sorted(v[0] for v in vals) == ["p1", "p2"])
+    started = []
+    with mock.patch.object(a, "start_job", lambda name, fn, *ar, **kw: started.append((name, ar))):
+        srv.tree.selection.return_value = ("p1",)
+        srv.host.set(False)
+        srv.install(False)
+        srv.host.set(True)
+        srv.install(False)
+    check("Patches: Install patch = patch only; 'Also host this server locally' adds the build",
+          started[0][1] == ("p1", "7.0.0", False, False) and started[1][1] == ("p1", "7.0.0", False, True))
+    srv.tree.selection.return_value = ()
+    loc.tree.insert.reset_mock()
+    loc.refresh()
+    vals = [cl[1]["values"] for cl in loc.tree.insert.call_args_list]
+    check("Local server: existing server listed as ready", any(v[0] == lp and v[3] == "ready" and v[-1] == sdir
+                                                             for v in vals) and loc.pid == lp)
+    asked = []
+    fd.askdirectory = lambda *a_, **k_: sdir
+    sd.askstring = lambda *a_, **k_: asked.append(a_) or "Again"
+    with mock.patch.object(a, "start_job", lambda name, fn, *ar, **kw: started.append((name, fn, ar))):
+        loc.add_existing()
+    check("Local server: Add existing server... asks folder + name only (no repo URL)",
+          len(asked) == 1 and "repo" not in str(asked).lower()
+          and started[-1][1].__name__ == "server_add_existing" and started[-1][2][0] == sdir)
+    fd.askdirectory = lambda *a_, **k_: ""
+    sd.askstring = lambda *a_, **k_: None
+    loc.hide.set(True)
+    loc.toggle_filter()
+    check("Local server: filter toggle persisted", Settings()["server_log_filter"] is True)
+    loc.tick()
+    sett.refresh()
+    jd = [j for j, _ in a.jobs if j.name == "check dependencies"]
+    if jd:
+        jd[0].wait(60)
+        a.pump()
+    check("Settings: dependency table filled by the check job", sett.deps.insert.called)
+    sett.save()
+    check("Settings: save keeps values", Settings()["tls_cafile"] == "/x/ca.pem")
+    # Windows: no "Linux: Wine runner dir / prefix" rows (values kept and saved unchanged)
+    from gipsl.gui import tab_settings as _ts
+    _rows, _orig_row, _flag = {}, _ts.row, _ts.SHOW_LINUX_RUNNER
+    try:
+        for _show in (True, False):
+            _ts.SHOW_LINUX_RUNNER = _show
+            _rows[_show] = []
+            _ts.row = lambda p_, r_, label, w_, _l=_rows[_show], **g_: (_l.append(label), _orig_row(p_, r_, label, w_, **g_))[1]
+            _tab = _ts.SettingsTab(a, a.nb)
+        with mock.patch.object(a.c, "set_linux") as _sl:
+            _tab.save()
+    finally:
+        _ts.row, _ts.SHOW_LINUX_RUNNER = _orig_row, _flag
+    check("Settings: Wine runner/prefix rows shown on Linux, hidden on Windows; save still keeps them",
+          "Linux: Wine runner dir" in _rows[True] and "Linux: Wine prefix" in _rows[True]
+          and not any("Wine" in l for l in _rows[False]) and "Game library folder" in _rows[False]
+          and _sl.called)
+    # Game library > Download: no dialog up front; the job asks with size + free space
+    with mock.patch.object(lib, "_entry", return_value={"source": "official", "version": "7.0.0",
+                                                         "label": "7.0.0 (official)", "languages": []}), \
+         mock.patch.object(a, "ask") as _ask, mock.patch.object(a, "start_job") as _sj:
+        lib.download()
+    check("Game library: Download starts the job directly (it confirms with size + free space)",
+          _sj.called and _sj.call_args[0][1] == a.c.download and not _ask.called)
+    # job pump: a job that logs, asks to confirm (dialog faked -> yes) and finishes
+    with mock.patch.object(gapp, "confirm_dialog", lambda root, t, d, *lb: True):
+        jj = a.start_job("demo", wants_confirm)
+        end = time.time() + 5
+        while jj.running and time.time() < end:
+            a.pump()
+            time.sleep(0.02)
+        a.pump()
+    check("App pump answers confirms and finishes jobs", jj.result == "yes" and a.jobs == [])
+
+    def fake_download():
+        with common.Overall(2000, done=500, step="chunk 1/2: downloading", interval=0) as ov:
+            ov.add(500)
+            ov.set_step("chunk 2/2: extracting")
+        return True
+    jd = a.start_job("download 7.0.0", fake_download)
+    jd.wait(10)
+    a.pump()
+    check("download overall progress shown in the Game library tab (bytes/total — %)",
+          lib.ov_text.get() == "1.0 / 2.0 KiB — 50.0%")
+    check("... and marked finished when the job ends", lib.ov_phase.get() == "finished")
+    with mock.patch.object(a.c, "open_log_folder") as olf:
+        sett.open_logs()
+    check("Settings: Open log folder", olf.called)
+    fd.asksaveasfilename = lambda *a_, **k_: os.path.join(T, "diag.zip")
+    with mock.patch.object(a, "start_job") as sj:
+        sett.save_diagnostics()
+    check("Settings: Save diagnostics... runs the diagnostics job to the chosen file",
+          sj.call_args[0][1].__name__ == "diagnostics" and sj.call_args[0][2].endswith("diag.zip"))
+    a.cancel_jobs()
+    answers["yes"] = True
+    root.state.return_value = "normal"
+    root.attributes.return_value = 0
+    root.geometry.return_value = "1000x700+10+20"
+    a.paned.winfo_height.return_value = 600
+    a.paned.sashpos.return_value = 480
+    a.on_close()
+    check("App closes", root.destroy.called)
+    check("Window size/position + log height saved on close",
+          Settings()["window"] == {"geometry": "1000x700+10+20", "log_height": 120})
+
+check("gui_available() reports the fake tk as usable", gui_available()[0] is True)
+del sys.modules["tkinter"]
+
+shutil.rmtree(T, ignore_errors=True)
+print(f"\n{ok} passed, {fail} failed")
+sys.exit(1 if fail else 0)

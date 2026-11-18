@@ -1,5 +1,7 @@
 # genshin-patcher
 
+> **Deprecated:** this v2.1 CLI is superseded by GI-PS-Launcher v3 at the repository root; kept for reference only.
+
 An all-in-one installer and launcher for a Genshin Impact (global PC) private server, on Windows
 and Linux. It is one Python script (3.13+, stdlib only) that drives a few external tools.
 

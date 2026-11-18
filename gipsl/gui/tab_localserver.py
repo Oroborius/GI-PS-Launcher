@@ -1,0 +1,210 @@
+"""Local server: the local servers you host (optional — playing never needs one). Add an
+existing server directory (no repo URL) or build one from a patch source; per server start /
+stop / remove, status, live log (packet lines filtered), console."""
+import os
+import tkinter as tk
+from tkinter import ttk
+
+from ..common import LauncherError
+from .widgets import LogPane, PAD, WrapLabel, choice_dialog, scrolled_tree
+
+STATUS_EVERY = 8          # ticks between status polls (~1 s)
+
+
+class LocalServerTab:
+    def __init__(self, app, nb):
+        self.app, self.c = app, app.c
+        self.frame = f = ttk.Frame(nb, padding=PAD)     # the log fills the tab: no scrolling body
+        f.columnconfigure(0, weight=1)
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        cols = ("id", "name", "kind", "status", "state", "linked_patch", "directory")
+        tf, self.tree = scrolled_tree(top, cols, (110, 150, 70, 90, 70, 140, 260), height=4,
+                                      selectmode="browse")
+        tf.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.switch())
+        bb = ttk.Frame(top)
+        bb.grid(row=0, column=1, sticky="n", padx=(6, 0))
+        ttk.Button(bb, text="Add existing server...", command=self.add_existing).pack(fill="x")
+        ttk.Button(bb, text="Build from patch source...", command=self.build).pack(fill="x", pady=4)
+        ttk.Button(bb, text="Remove", command=self.remove).pack(fill="x")
+        WrapLabel(top, text="Optional: only needed to host a server on this computer. Existing "
+                            "servers are used in place (no repo needed). Launching against "
+                            "127.0.0.1:8088 offers to start the linked server.",
+                  style="Hint.TLabel").grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ctl = ttk.Frame(f)
+        ctl.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ctl.columnconfigure(2, weight=1)
+        ttk.Button(ctl, text="Start", command=self.start).grid(row=0, column=0)
+        ttk.Button(ctl, text="Stop", command=self.stop).grid(row=0, column=1, padx=4)
+        self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
+        ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
+                        command=self.toggle_filter).grid(row=0, column=3, sticky="e")
+        self.state = tk.StringVar(value="")
+        WrapLabel(ctl, textvariable=self.state).grid(row=1, column=0, columnspan=4, sticky="ew",
+                                                     pady=(4, 0))
+        self.log = LogPane(f, height=10)
+        self.log.grid(row=2, column=0, sticky="nsew", pady=6)
+        f.rowconfigure(2, weight=1)
+        cmd = ttk.Frame(f)
+        cmd.grid(row=3, column=0, sticky="ew")
+        cmd.columnconfigure(1, weight=1)
+        ttk.Label(cmd, text="Console command").grid(row=0, column=0, padx=(0, 8))
+        self.cmd = tk.StringVar()
+        e = ttk.Entry(cmd, textvariable=self.cmd)
+        e.grid(row=0, column=1, sticky="ew", padx=(0, 4))
+        e.bind("<Return>", lambda ev: self.send())
+        ttk.Button(cmd, text="Send", command=self.send).grid(row=0, column=2)
+        self.tail = None
+        self.pid = None
+        self.n = 0
+        self._rows = {}
+
+    # ---- list
+    def refresh(self):
+        sel = self.selected() or self.pid
+        for i in self.tree.get_children():
+            self.tree.delete(i)
+        srcs = self.c.patch_sources()
+        links = {}
+        for pid, r in srcs.items():
+            if r.get("server_id"):
+                links.setdefault(r["server_id"], []).append(pid)
+        self._rows = {}
+        for sid, rec, running in self.c.server_rows():
+            self._rows[sid] = (rec, running)
+            status = rec.get("status") or "?"
+            self.tree.insert("", "end", iid=sid, values=(
+                sid, rec.get("name") or sid, rec.get("kind"), status,
+                "running" if running else "stopped", ", ".join(links.get(sid, [])) or "-",
+                rec.get("dir") or "(built) " + os.path.join("servers", sid)))
+        ids = list(self._rows)
+        if sel not in ids:
+            from ..localservers import pick_server
+            sel = pick_server(self.c.st, self.c.st["last"].get("patch")) if ids else None
+        if sel:
+            try:
+                self.tree.selection_set(sel)
+            except tk.TclError:
+                pass
+        if sel != self.pid:
+            self.switch(sel)
+        if not ids:
+            self.state.set("no local server — add an existing one or build one (optional)")
+
+    def selected(self):
+        s = self.tree.selection()
+        return s[0] if s else None
+
+    def switch(self, sid=None):
+        sid = sid or self.selected()
+        if sid == self.pid and self.tail is not None:
+            return
+        self.pid = sid
+        self.log.clear()
+        self.tail = self.c.server_log_tail(self.pid, self.hide.get()) if self.pid else None
+        if self.tail:
+            self.tail.read_new()
+            self.log.set_lines(self.tail.lines())
+        self.poll_status()
+
+    def toggle_filter(self):
+        self.c.set_log_filter(self.hide.get())
+        if self.tail:
+            self.tail.hide_packets = self.hide.get()
+            self.log.set_lines(self.tail.lines())
+
+    def poll_status(self):
+        if not self.pid:
+            return
+        try:
+            s = self.c.server_status(self.pid)
+            rec = self._rows.get(self.pid, ({}, False))[0]
+            extra = "" if rec.get("status") in ("ready", None) else \
+                f" — {rec.get('status')}: " + "; ".join(rec.get("problems") or [])
+            self.state.set(f"{self.pid}: " + (f"running (pid {s['pid']})" if s["running"]
+                                              else "stopped") + extra)
+        except LauncherError as e:
+            self.state.set(str(e))
+
+    def tick(self):
+        if self.tail:
+            self.log.append(self.tail.read_new())
+        self.n += 1
+        if self.n % STATUS_EVERY == 0:
+            self.poll_status()
+
+    # ---- actions
+    def add_existing(self):
+        add_existing_server(self.app)
+
+    def build(self):
+        srcs = self.c.patch_sources()
+        opts = [f"{r.get('name') or pid} [{pid}]" for pid, r in sorted(srcs.items())
+                if r.get("has_server")]
+        if not opts:
+            self.app.error("Build local server", "No patch source describes a server to build. "
+                                                 "Add a patch source on the Patches tab, or add "
+                                                 "an existing server directory.")
+            return
+        pick = choice_dialog(self.app.root, "Build local server",
+                             "Build the server described by patch source:", opts)
+        if not pick:
+            return
+        pid = pick.rsplit("[", 1)[1].rstrip("]")
+        self.app.start_job("build server from " + pid, self.c.server_build, pid)
+
+    def remove(self):
+        sid = self.selected()
+        if not sid:
+            return
+        rec = self._rows.get(sid, ({}, False))[0]
+        what = ("Its build, logs and database are deleted." if rec.get("kind") == "built" else
+                f"The server folder {rec.get('dir')} itself is not touched.")
+        if self.app.ask("Remove local server", f"Remove local server {sid}? {what}"):
+            self.app.start_job("remove server " + sid, self.c.server_remove, sid)
+
+    def start(self):
+        if self.pid:
+            self.app.start_job(f"start server {self.pid}", self.c.server_start, self.pid)
+
+    def stop(self):
+        if self.pid:
+            self.app.start_job(f"stop server {self.pid}", self.c.server_stop, self.pid)
+
+    def send(self):
+        text = self.cmd.get().strip()
+        if not text or not self.pid:
+            return
+        try:
+            self.c.send_command(self.pid, text)
+            self.log.append(f"> {text}")
+            self.cmd.set("")
+        except LauncherError as e:
+            self.app.error("Console", str(e))
+
+
+def add_existing_server(app):
+    """Folder picker + name (+ which jar, if there are several). No repo URL: an existing server
+    is used in place and is ready right away."""
+    from tkinter import filedialog, simpledialog
+    d = filedialog.askdirectory(parent=app.root, title="Existing server folder (holds the server .jar)")
+    if not d:
+        return
+    from ..localservers import jars_in
+    jars = jars_in(d)
+    if not jars:
+        app.error("Existing server", f"{d} has no .jar file — pick the folder that holds the "
+                                     f"server jar (with config.json and resources).")
+        return
+    jar = None
+    if len(jars) > 1:
+        jar = choice_dialog(app.root, "Existing server", "Which jar is the server?", jars)
+        if not jar:
+            return
+    name = simpledialog.askstring("Existing server", "Name:", initialvalue=os.path.basename(d),
+                                  parent=app.root)
+    if name is None:
+        return
+    app.start_job("add existing server", app.c.server_add_existing, d, name.strip(), jar)

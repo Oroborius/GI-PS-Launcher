@@ -1,0 +1,359 @@
+"""Linux runtime: Wine runner + prefix setup (shared between profiles that use the same
+runner), the security-file stand-in, the LD_PRELOAD host-redirect shim and the steam.exe launch
+chain (what Game.sh does)."""
+import datetime, http.client, os, re, shutil, stat, subprocess, tempfile, time, urllib.error
+from .common import run_hidden, popen_hidden
+
+from .common import (PACKER_ID, system_python, contained, die, download, log, port_up, rmtree,
+                     sha256_file, wait_port)
+
+def fetch_verified(url, sha, dldir, what):
+    """Download a cfg-listed tool archive (runner / Mono / DXVK) and check its sha256."""
+    from urllib.parse import urlsplit
+    os.makedirs(dldir, exist_ok=True)
+    name = re.sub(r'[^\w.\-]', '_', os.path.basename(urlsplit(url).path)) or what
+    dest = os.path.join(dldir, name)
+    if os.path.isfile(dest) and sha256_file(dest) == sha:
+        log(f"{what}: using cached {dest}")
+        return dest
+    log(f"{what}: downloading {url}")
+    try:
+        download(url, dest)
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        die(f"{what}: download failed: {e}")
+    got = sha256_file(dest)
+    if got != sha:
+        os.remove(dest)
+        die(f"{what}: sha256 mismatch ({got} != {sha}) — refusing to use it")
+    return dest
+
+
+def extract_tar(path, dest):
+    import tarfile
+    os.makedirs(dest, exist_ok=True)
+    log(f"extracting {os.path.basename(path)} -> {dest}")
+    try:
+        with tarfile.open(path, "r:*") as t:
+            t.extractall(dest, filter="data")     # refuses absolute paths / escapes
+    except (tarfile.TarError, OSError) as e:
+        die(f"cannot extract {path}: {e}")
+
+
+def wine_env(runner, prefix, debug="-all"):
+    return dict(os.environ, WINEPREFIX=prefix, WINEARCH="win64", WINEDEBUG=debug,
+                PATH=os.path.join(runner, "bin") + os.pathsep + os.environ.get("PATH", ""))
+
+
+PREFIX_MARKER = ".gi-ps-launcher-prefix"
+LEGACY_PREFIX_MARKERS = (".genshin-patcher-prefix",)    # prefixes made by genshin-patcher 2.x
+
+
+def setup_prefix(runner, prefix, lx, dldir, own):
+    """Port of bin/prefix-setup.sh: fresh win64 prefix, then (if the cfg lists them) Wine
+    Mono and DXVK. Each step is skipped when already done."""
+    wine, ws = os.path.join(runner, "bin", "wine"), os.path.join(runner, "bin", "wineserver")
+    env = wine_env(runner, prefix)
+    q = dict(env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.path.exists(ws):
+        run_hidden([ws, "-k"], **q)
+    marker = os.path.join(prefix, PREFIX_MARKER)
+    ours = any(os.path.isfile(os.path.join(prefix, m)) for m in (PREFIX_MARKER,) + LEGACY_PREFIX_MARKERS)
+    if not os.path.isfile(os.path.join(prefix, "system.reg")):
+        if os.path.exists(prefix) and os.listdir(prefix):
+            # a half-made prefix is only wiped if this tool created it (marker file)
+            if not own or not ours or os.path.islink(prefix):
+                die(f"{prefix} exists but is not a Wine prefix (no system.reg) and was not "
+                    f"created by this launcher — refusing to touch it; remove it yourself")
+            log(f"prefix: removing the incomplete prefix {prefix} (created by this tool)")
+            rmtree(prefix)
+        os.makedirs(prefix, exist_ok=True)
+        with open(marker, "w") as fh:
+            fh.write(f"created by {PACKER_ID} {datetime.datetime.now().isoformat()}\n")
+        log(f"prefix: creating win64 prefix at {prefix}")
+        from .common import stream_run
+        if stream_run([wine, "wineboot", "-u"], env=env):
+            die("wineboot failed")
+        if os.path.exists(ws):
+            run_hidden([ws, "-w"], **q)
+        if not os.path.isfile(os.path.join(prefix, "system.reg")):
+            die(f"wineboot did not create {prefix}/system.reg")
+    else:
+        log(f"prefix: {prefix} exists")
+    if lx.get("mono_url"):
+        r = run_hidden([wine, "uninstaller", "--list"], env=env, capture_output=True, text=True)
+        if "mono" not in r.stdout.lower():
+            msi = fetch_verified(lx["mono_url"], lx["mono_sha256"], dldir, "Wine Mono")
+            log("prefix: installing Wine Mono")
+            if run_hidden([wine, "msiexec", "/i", msi, "/qn", "/norestart"], env=env).returncode:
+                die("Wine Mono install failed")
+        else:
+            log("prefix: Wine Mono present")
+    if lx.get("dxvk_url"):
+        ureg = os.path.join(prefix, "user.reg")
+        have = os.path.isfile(ureg) and '"dxgi"="native"' in open(ureg, errors="replace").read()
+        if not have:
+            arc = fetch_verified(lx["dxvk_url"], lx["dxvk_sha256"], dldir, "DXVK")
+            xd = os.path.join(dldir, "dxvk")
+            shutil.rmtree(xd, ignore_errors=True)
+            extract_tar(arc, xd)
+            base = contained(xd, lx["dxvk_dir"], "dxvk_dir") if lx.get("dxvk_dir") else xd
+            n = 0
+            for arch, sysdir in (("x64", "system32"), ("x32", "syswow64")):
+                sd = os.path.join(base, arch)
+                dd = os.path.join(prefix, "drive_c", "windows", sysdir)
+                if os.path.isdir(sd) and os.path.isdir(dd):
+                    for f in os.listdir(sd):
+                        if f.lower().endswith(".dll") and os.path.isfile(os.path.join(sd, f)):
+                            shutil.copy2(os.path.join(sd, f), os.path.join(dd, f)); n += 1
+            if not n:
+                die(f"DXVK archive has no x64/ or x32/ DLLs under {base} (check dxvk_dir)")
+            for dll in ("d3d9", "d3d10core", "d3d11", "dxgi"):
+                run_hidden([wine, "reg", "add", r"HKCU\Software\Wine\DllOverrides", "/v", dll,
+                                "/d", "native", "/f"], **q)
+            log(f"prefix: DXVK installed ({n} DLLs, native overrides set)")
+        else:
+            log("prefix: DXVK overrides present")
+    if os.path.exists(ws):
+        run_hidden([ws, "-w"], **q)
+    if not os.path.isfile(os.path.join(prefix, "drive_c", "windows", "system32", "steam.exe")):
+        log("WARNING: the prefix has no system32/steam.exe — the launch chain needs it "
+            "(Proton-based runners such as dwproton provide it)")
+    log("prefix: ready")
+
+
+def make_cert(secdir):
+    """Self-signed cert for the security-file stand-in (same subject as the repo's)."""
+    ossl = shutil.which("openssl")
+    if not ossl:
+        log(f"NOTE: openssl not found — put cert.pem/key.pem into {secdir} yourself")
+        return
+    os.makedirs(secdir, exist_ok=True)
+    r = run_hidden([ossl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+                        "-keyout", os.path.join(secdir, "key.pem"),
+                        "-out", os.path.join(secdir, "cert.pem"),
+                        "-subj", "/CN=dispatchosglobal.yuanshen.com", "-addext",
+                        "subjectAltName=DNS:dispatchosglobal.yuanshen.com,DNS:*.yuanshen.com"],
+                       capture_output=True, text=True)
+    if r.returncode:
+        log(f"WARNING: openssl failed: {r.stderr.strip()[:200]}")
+    else:
+        log(f"generated self-signed cert/key in {secdir}")
+
+
+
+def strip_hoyoprotect(prefix):
+    """The anticheat registers a HoYoProtect service each run; remove it (as Game.sh does)."""
+    for d in ("system32", os.path.join("system32", "drivers")):
+        try:
+            os.remove(os.path.join(prefix, "drive_c", "windows", d, "HoYoKProtect.sys"))
+        except OSError:
+            pass
+    reg = os.path.join(prefix, "system.reg")
+    with open(reg, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines(keepends=True)
+    out, skip = [], False
+    for ln in lines:
+        if ln.startswith("["):
+            skip = "HoYoProtect" in ln
+        if not skip:
+            out.append(ln)
+    if len(out) != len(lines):
+        with open(reg + ".tmp", "w", encoding="utf-8") as fh:
+            fh.writelines(out)
+        os.replace(reg + ".tmp", reg)
+        log("removed the HoYoProtect service from the prefix")
+
+
+def unpriv_port_start():
+    try:
+        with open("/proc/sys/net/ipv4/ip_unprivileged_port_start") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return 1024
+
+
+def ensure_shim(tools):
+    """tools/bin/hostredirect.so, (re)built with gcc when missing or older than its .c."""
+    so = os.path.join(tools, "bin", "hostredirect.so")
+    src = os.path.join(tools, "bin", "hostredirect.c")
+    have = os.path.isfile(so)
+    if have and not (os.path.isfile(src) and os.path.getmtime(src) > os.path.getmtime(so)):
+        return so
+    if not os.path.isfile(src):
+        die(f"{src} missing — the patch repo's [patch:linux] tools must include bin/hostredirect.c")
+    if not shutil.which("gcc"):
+        if have:
+            log(f"WARNING: {src} is newer than {so} but gcc is missing — using the old build")
+            return so
+        die("gcc is needed once to build the hostredirect shim (Arch: sudo pacman -S gcc; "
+            "Debian/Ubuntu: sudo apt install gcc libc6-dev)")
+    r = run_hidden(["gcc", "-shared", "-fPIC", "-O2", "-o", so + ".tmp", src, "-ldl"])
+    if r.returncode:
+        try:
+            os.remove(so + ".tmp")
+        except OSError:
+            pass
+        die("building hostredirect.so failed")
+    os.replace(so + ".tmp", so)
+    log(f"{'rebuilt' if have else 'built'} {so}")
+    return so
+
+
+PRELOAD_UNSAFE = re.compile(r'[\s:]')        # ld.so splits LD_PRELOAD on spaces and colons
+
+
+def preload_path(so):
+    """A path usable in LD_PRELOAD. If so's path has a space or colon, copy it (by content
+    hash) to $XDG_RUNTIME_DIR/genshin-patcher/ or <tmp>/genshin-patcher-<uid>/."""
+    if not PRELOAD_UNSAFE.search(so):
+        return so
+    h = sha256_file(so)
+    cands = [os.path.join(os.environ["XDG_RUNTIME_DIR"], "genshin-patcher")] \
+        if os.environ.get("XDG_RUNTIME_DIR") else []
+    cands += [os.path.join(tempfile.gettempdir(), f"genshin-patcher-{os.getuid()}"),
+              f"/tmp/genshin-patcher-{os.getuid()}"]
+    for d in cands:
+        if PRELOAD_UNSAFE.search(d):
+            continue
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            st = os.lstat(d)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            continue                             # not ours / writable by others: skip it
+        dst = os.path.join(d, f"hostredirect-{h[:16]}.so")
+        if not (os.path.isfile(dst) and not os.path.islink(dst) and sha256_file(dst) == h):
+            shutil.copyfile(so, dst + ".tmp")
+            os.chmod(dst + ".tmp", 0o700)
+            os.replace(dst + ".tmp", dst)
+        log(f"{so} has a space or ':' (LD_PRELOAD separators) — preloading the copy {dst}")
+        return dst
+    die(f"{so} has a space or ':' and there is no safe private dir to copy it to — "
+        f"set XDG_RUNTIME_DIR or move the install")
+
+
+
+def launch_linux(game, rt, procs, logs, dry_run=False):
+    """rt: {runner, prefix, tools, sec_payload, secsrv_port}. Starts the security-file
+    stand-in (kept in procs, stopped by the caller), then the game through steam.exe."""
+    tools, runner, prefix = rt["tools"], rt.get("runner") or "", rt.get("prefix") or ""
+    wine = os.path.join(runner, "bin", "wine") if runner else ""
+    if not runner or not os.access(wine, os.X_OK):
+        die(f"no Wine runner ({wine or 'unset'}) — install the profile again (its cfg needs "
+            f"[linux] runner_url) or set a runner in Settings")
+    if not os.path.isfile(os.path.join(prefix, "system.reg")):
+        die(f"Wine prefix {prefix} is not set up — install the profile again")
+    env = wine_env(runner, prefix, os.environ.get("WINEDEBUG", "fixme-all"))
+    env.update(WINE_ENABLE_TIMEOUT_FIX="1", WINELOADERNOEXEC="1", DXVK_STATE_CACHE_PATH=game,
+               DISPLAY=os.environ.get("DISPLAY", ":0"))
+    ws = os.path.join(runner, "bin", "wineserver")
+    if os.path.exists(ws):
+        run_hidden([ws, "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+    strip_hoyoprotect(prefix)
+    mb = os.path.join(game, "mhypbase.dll")
+    if not os.path.exists(mb) and os.path.exists(mb + ".bak"):
+        os.rename(mb + ".bak", mb)
+    # security-file stand-in (dispatchosglobal.yuanshen.com -> 127.0.0.1:443 via the shim)
+    secport = int(rt.get("secsrv_port") or 443)
+    sechp = f"127.0.0.1:{secport}"
+    if port_up(sechp):
+        log(f"security-file stand-in already listening on {sechp}")
+    else:
+        secsrv = os.path.join(tools, "bin", "secsrv.py")
+        secdir = os.path.join(tools, "secfile")
+        payload = rt.get("sec_payload") or "OSRELWin7.1.0.bin"
+        if not os.path.isfile(secsrv):
+            die(f"{secsrv} missing — the patch repo's [patch:linux] tools must include bin/secsrv.py")
+        miss = [f for f in (payload, "cert.pem", "key.pem") if not os.path.isfile(os.path.join(secdir, f))]
+        if miss:
+            die(f"missing in {secdir}: {', '.join(miss)}. The 7.0.0 client needs HoYo's security "
+                f"payload ({payload}) served locally under Wine; it is never bundled — copy it there.")
+        start = unpriv_port_start()
+        if secport < start and os.geteuid() != 0:
+            die(f"binding {sechp} needs privileges: net.ipv4.ip_unprivileged_port_start is "
+                f"{start}. Allow it once with  sudo sysctl -w net.ipv4.ip_unprivileged_port_start="
+                f"{secport}  (persist: echo 'net.ipv4.ip_unprivileged_port_start={secport}' | sudo "
+                f"tee /etc/sysctl.d/60-genshin.conf), then run again.")
+        os.makedirs(os.path.join(tools, "logs"), exist_ok=True)
+        with open(os.path.join(tools, "logs", "secsrv.out"), "ab") as lf:
+            p = popen_hidden([system_python(), "-I", secsrv], stdin=subprocess.DEVNULL,
+                                 stdout=lf, stderr=subprocess.STDOUT,
+                                 env=dict(os.environ, SEC_PAYLOAD=payload, SECSRV_PORT=str(secport)))
+        procs.append(p)
+        if not wait_port(sechp, 10, p):
+            die(f"security-file stand-in failed to bind {sechp} — see {tools}/logs/secsrv.out")
+        log(f"security-file stand-in on {sechp} (payload {payload})")
+    so = preload_path(ensure_shim(tools))
+    if dry_run:
+        log("dry run: not starting the game")
+        return 0
+    env["LD_PRELOAD"] = so + (":" + os.environ["LD_PRELOAD"] if os.environ.get("LD_PRELOAD") else "")
+    exe = "Z:" + os.path.join(game, "GenshinImpact.exe").replace("/", "\\")
+    cmd = [wine, r"c:\windows\system32\steam.exe", exe]
+    os.makedirs(logs, exist_ok=True)
+    glog = os.path.join(logs, "game.log")
+    log(f"game$ {' '.join(cmd)}   (log: {glog}; force-kill: WINEPREFIX={prefix} {ws} -k)")
+    try:
+        os.remove(os.path.join(game, "driverError.log"))
+    except OSError:
+        pass
+    with open(glog, "wb") as lf:
+        p = popen_hidden(cmd, cwd=game, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        try:
+            while p.poll() is None:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            log("interrupted — killing the game (wineserver -k)")
+            run_hidden([ws, "-k"], env=env)
+        rc = p.wait()
+    log(f"game exited (code {rc})")
+    de = os.path.join(game, "driverError.log")
+    if os.path.isfile(de):
+        with open(de, errors="replace") as fh:
+            log("anticheat driver error: " + (fh.read().strip().splitlines() or [""])[-1])
+    return rc
+
+
+def runner_key(lx):
+    """Profiles whose cfg names the same runner archive (sha256) share one runner + prefix."""
+    return (lx.get("runner_sha256") or "")[:16]
+
+
+def ensure_runtime(lx, data_dir, override_runner="", override_prefix=""):
+    """Runner (downloaded once per archive sha256 into <data>/runners/<key>/) and prefix
+    (<data>/prefixes/<key>/, created/updated by setup_prefix). User overrides from Settings
+    win: an existing runner dir, an existing prefix (used as-is if it already has system.reg).
+    Returns {runner, prefix}."""
+    lx = lx or {}
+    dl = os.path.join(data_dir, "downloads")
+    if override_runner:
+        runner = os.path.abspath(override_runner)
+        if not os.access(os.path.join(runner, "bin", "wine"), os.X_OK):
+            die(f"runner {runner}: no executable bin/wine in it")
+        key = "custom-" + re.sub(r'[^\w.-]', '_', os.path.basename(runner.rstrip("/")))[:40]
+    elif lx.get("runner_url"):
+        key = runner_key(lx)
+        base = os.path.join(data_dir, "runners", key)
+        runner = contained(base, lx["runner_dir"], "runner_dir")
+        if not os.access(os.path.join(runner, "bin", "wine"), os.X_OK):
+            arc = fetch_verified(lx["runner_url"], lx["runner_sha256"], dl, "runner")
+            extract_tar(arc, base)
+            if not os.access(os.path.join(runner, "bin", "wine"), os.X_OK):
+                die(f"runner archive has no executable {lx['runner_dir']}/bin/wine")
+        else:
+            log(f"runner: shared {runner}")
+    else:
+        die("the profile's patcher.cfg has no [linux] runner_url — set an existing Wine/Proton "
+            "runner in Settings (Linux runner)")
+    if override_prefix:
+        prefix = os.path.abspath(override_prefix)
+        if os.path.isfile(os.path.join(prefix, "system.reg")):
+            log(f"prefix: using your existing prefix {prefix} unchanged")
+            return {"runner": runner, "prefix": prefix}
+        setup_prefix(runner, prefix, lx, dl, False)
+    else:
+        prefix = os.path.join(data_dir, "prefixes", key)
+        setup_prefix(runner, prefix, lx, dl, True)
+    return {"runner": runner, "prefix": prefix}
