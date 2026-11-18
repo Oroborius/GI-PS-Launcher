@@ -7,6 +7,7 @@ APP = os.path.dirname(HERE)
 sys.path.insert(0, APP)
 os.environ.setdefault("GIPSL_CONFIG_DIR", tempfile.mkdtemp(prefix="gipsl-cfg-"))
 os.environ.setdefault("GIPSL_DATA_DIR", tempfile.mkdtemp(prefix="gipsl-data-"))
+os.environ["GIPSL_RUNTIME_SEARCH_HOME"] = tempfile.mkdtemp(prefix="gipsl-home-")   # never the real ~
 from gipsl import common, cfg, steps, server, patchstate as ps, runtime_linux as rtl, pack as pk
 
 P = os.path.join(APP, "gi-ps-launcher.py")
@@ -198,7 +199,8 @@ check("#9 identical .orig: nothing rotated", len(os.listdir(g)) == n_before)
 vals = {"repo": r"C:\Users\me\My Repo", "server": "D:\\", "stage": r"C:\s", "game": r"C:\g",
         "install": r"C:\i", "tools": r"C:\t"}
 f = steps.fill("gradlew -p {repo} {server} {stage}", vals, "windows")
-check("#10 always double-quoted", f == r'gradlew -p "C:\Users\me\My Repo" "D:\\" "C:\s"')
+check("#10 always double-quoted (3.2: gradle steps get --no-daemon)",
+      f == r'gradlew -p "C:\Users\me\My Repo" "D:\\" "C:\s" --no-daemon')
 for bad in ("%PATH%", "a^b", "a&b", "a|b", "a<b", "a>b", 'a"b'):
     check(f"#10 refuses {bad!r}", dies(steps.fill, "x {repo}", dict(vals, repo="C:\\" + bad), "windows"))
 check("#10 python3 -> quoted interpreter", steps.fill("python3 x.py", vals, "windows").startswith('"'))
@@ -440,8 +442,13 @@ cfgb = get(os.path.join(M0, "gameassets.cfg"))
 rc, o = cli("pack", "--cfg-only", M0)
 check("2.1 --cfg-only == regenerated cfg", rc == 0 and get(os.path.join(M0, "gameassets.cfg")) == cfgb)
 p30 = quiet(cfg.parse_asset_cfg, cfgb.decode(), "x")[0]
-check("3.0 cfg is schema 2 with pkg_version_md5 and the right set sizes", isinstance(p30, dict)
-      and p30["schema"] == 2 and p30["pkg_version_md5"]
+from gipsl import contenthash as _ch
+_src_hash = _ch.compute_full(SRC)
+check("3.2 cfg is schema 3: pkg_version_md5, the content hash of SRC (kept through repack and "
+      "--cfg-only), right set sizes", isinstance(p30, dict)
+      and p30["schema"] == 3 and p30["pkg_version_md5"]
+      and p30["content_hash"] == _src_hash["content_hash"] and p30["modified"] is False
+      and p30["audio_hash"] == _src_hash["audio"] and p30["content_files"] == _src_hash["content_files"]
       and [s["size"] for s in p30["sets"]] == [sum(NEW[n] for n, _, _ in G9), sum(NEW[n] for n, _, _ in A9)])
 if gp20 is not None:
     r20, o20 = quiet(gp20.parse_asset_cfg, cfgb.decode(), "x")
@@ -556,8 +563,9 @@ check("2.1 chunk_methods BCJ2 counts as compressed", pk.chunk_methods(
 check("2.1 --level 10 rejected", cli("pack", "--cfg-only", M9, "--level", "10")[0] != 0)
 
 shutil.rmtree(T, onexc=lambda f, p, e: None)
-for _d in (os.environ.get("GIPSL_CONFIG_DIR"), os.environ.get("GIPSL_DATA_DIR")):
-    if _d and os.path.basename(_d).startswith(("gipsl-cfg-", "gipsl-data-")):
+for _d in (os.environ.get("GIPSL_CONFIG_DIR"), os.environ.get("GIPSL_DATA_DIR"),
+           os.environ.get("GIPSL_RUNTIME_SEARCH_HOME")):
+    if _d and os.path.basename(_d).startswith(("gipsl-cfg-", "gipsl-data-", "gipsl-home-")):
         shutil.rmtree(_d, ignore_errors=True)
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)

@@ -12,10 +12,17 @@ it, or by the user) for that convenience only.
 
 Launcher-side files of a server live in its home (<data>/servers/<id>; servers migrated from
 v3.0 keep <data>/profiles/<id>): logs/ (server.log, console channel, pid file) and mongodb/ (the
-MongoDB the launcher starts when none is running on the server's port)."""
+MongoDB the launcher starts for a BUILT server, or for an existing one only when the user chose
+"new empty database").
+
+An existing server keeps its own database: its MongoDB data dir (detected next to the server —
+<server>/../mongodb-data, <server>/mongodb-data, <server>/data/db, ... — or chosen by the user)
+is stored in the record (mongo_dbpath) and mongod is started on it, on the port from its
+config.json. The launcher never silently creates a new, empty database for an existing server."""
 import json, os, re, time, zipfile
 
-from .common import PATCH_CFG, confirm, contained, die, log, rmtree
+from .common import (PATCH_CFG, ResourceLock, confirm, contained, die, log, remove_or_die,
+                     rmtree)
 from .steps import fill, git_fetch, java_major, need_git, run_steps
 from . import profiles
 from .profiles import host_os, make_id
@@ -60,6 +67,36 @@ def mongo_port_of(server_dir, default=27017):
         return int(m.group(2)) if m else default
     except (KeyError, TypeError):
         return default
+
+
+MONGO_CANDIDATES = ("../mongodb-data", "mongodb-data", "../mongodb", "mongodb", "data/db",
+                    "../data/db", "db", "../db", "mongo", "../mongo", "database", "mongodb/data")
+
+
+def is_mongo_dbpath(d):
+    """A MongoDB data dir (WiredTiger files)."""
+    return os.path.isfile(os.path.join(d, "WiredTiger")) or \
+        os.path.isfile(os.path.join(d, "WiredTiger.wt"))
+
+
+def find_mongo_dbpaths(server_dir):
+    """MongoDB data dirs next to an existing server (most likely first)."""
+    out = []
+    for rel in MONGO_CANDIDATES:
+        d = os.path.normpath(os.path.join(server_dir, rel))
+        if os.path.isdir(d) and is_mongo_dbpath(d) and d not in out:
+            out.append(d)
+    return out
+
+
+def check_dbpath(d):
+    d = os.path.abspath(os.path.expanduser(d))
+    if not os.path.isdir(d):
+        die(f"MongoDB data dir {d} does not exist")
+    if not is_mongo_dbpath(d):
+        die(f"{d} is not a MongoDB data dir (no WiredTiger files) — pick the folder mongod "
+            f"was started with (--dbpath)")
+    return d
 
 
 def resources_dir_of(server_dir):
@@ -140,7 +177,10 @@ def refresh(settings, sid):
     rec = settings.get_server(sid)
     d = server_dir(settings, sid)
     if rec.get("kind") == "built" and not os.path.isfile(os.path.join(d, rec.get("artifact") or "-")):
-        status, problems = "not built", ["not built yet (Build)"]
+        if rec.get("status") == "build failed":
+            status, problems = "build failed", rec.get("problems") or ["build failed"]
+        else:
+            status, problems = "not built", ["not built yet (Build)"]
     else:
         problems, _ = check_dir(d, rec.get("artifact"), check_java=False)
         if rec.get("kind") == "built":       # writes its config.json on first start
@@ -152,9 +192,38 @@ def refresh(settings, sid):
     return rec
 
 
-def add_existing(settings, path, name=None, jar=None, java=None, link=None):
+def resolve_db(sdir, port, mongo_dbpath=None, mongo_new_db=False, interactive_hint=""):
+    """(dbpath or None, new_db, note) for an existing server: an explicit dbpath, an explicit
+    new database, the one data dir found next to the server, or (nothing found) a MongoDB that
+    already runs on its port. Dies when it can't tell (the user has to choose)."""
+    if mongo_dbpath and mongo_new_db:
+        die("--mongo-dbpath and --mongo-new-db exclude each other")
+    if mongo_dbpath:
+        return check_dbpath(mongo_dbpath), False, "chosen"
+    if mongo_new_db:
+        return None, True, "new empty database (your choice)"
+    found = find_mongo_dbpaths(sdir)
+    if len(found) == 1:
+        return found[0], False, "found next to the server"
+    if len(found) > 1:
+        die(f"several MongoDB data dirs next to {sdir}: {', '.join(found)} — choose one "
+            f"({interactive_hint or '--mongo-dbpath DIR'})")
+    from .common import port_up
+    if port_up(f"127.0.0.1:{port}"):
+        return None, False, f"no data dir found; the MongoDB running on port {port} is used"
+    die(f"no MongoDB data dir found next to {sdir} (looked for "
+        f"{', '.join(MONGO_CANDIDATES[:5])}, ...) and nothing runs on port {port}. Choose the "
+        f"server's existing database ({interactive_hint or '--mongo-dbpath DIR'}) or "
+        f"explicitly start a new empty one (--mongo-new-db) — the launcher never creates an "
+        f"empty database for an existing server on its own")
+
+
+def add_existing(settings, path, name=None, jar=None, java=None, link=None, mongo_dbpath=None,
+                 mongo_new_db=False):
     """Add an existing server directory (used in place). No repo URL is involved. Returns the
-    id; the server is 'ready' right away when its jar, config.json and resources are there."""
+    id; the server is 'ready' right away when its jar, config.json and resources are there.
+    Its database: mongo_dbpath (chosen), detected next to the server, or mongo_new_db=True
+    (an explicit new, empty database)."""
     sdir = os.path.abspath(os.path.expanduser(path))
     if not os.path.isdir(sdir):
         die(f"{sdir} is not a directory")
@@ -167,10 +236,13 @@ def add_existing(settings, path, name=None, jar=None, java=None, link=None):
     if link:
         settings.get_patch(link)
     problems, notes = check_dir(sdir, art, java)
+    port = mongo_port_of(sdir)
+    dbpath, new_db, dbnote = resolve_db(sdir, port, mongo_dbpath, mongo_new_db)
     sid = make_id(name or os.path.basename(sdir.rstrip(os.sep)) or "server", settings.servers())
     rec = {"id": sid, "name": name or os.path.basename(sdir.rstrip(os.sep)) or sid,
            "kind": "existing", "home": os.path.join("servers", sid), "dir": sdir,
-           "artifact": art, "java": java, "mongo_port": mongo_port_of(sdir),
+           "artifact": art, "java": java, "mongo_port": port,
+           "mongo_dbpath": dbpath, "mongo_new_db": new_db,
            "config_set": [], "commit": None, "source": link or None, "added": time.time(),
            "status": "ready" if not problems else "incomplete", "problems": problems}
     settings.put_server(sid, rec)
@@ -180,9 +252,51 @@ def add_existing(settings, path, name=None, jar=None, java=None, link=None):
         + (f", Java {java}+" + (" detected from the jar" if java == detected and detected else "")
            if java else "") + f", MongoDB port {rec['mongo_port']} from its config.json) — "
         + ("ready" if not problems else "incomplete: " + "; ".join(problems)))
+    log("database: " + (f"MongoDB data dir {dbpath} ({dbnote})" if dbpath else dbnote))
     for n in notes:
         log("note: " + n)
     return sid
+
+
+def set_db(settings, sid, mongo_dbpath=None, mongo_new_db=False):
+    """Choose the database of an existing server (its MongoDB data dir, or a new empty one)."""
+    rec = settings.get_server(sid)
+    if rec.get("kind") != "existing":
+        die(f"local server {sid!r} is built by the launcher — its database is managed for it")
+    from .server import server_status
+    if server_status(server_logs(settings, sid))["running"]:
+        die(f"local server {sid!r} is running — stop it first")
+    if mongo_dbpath and mongo_new_db:
+        die("--mongo-dbpath and --mongo-new-db exclude each other")
+    rec["mongo_dbpath"] = check_dbpath(mongo_dbpath) if mongo_dbpath else None
+    rec["mongo_new_db"] = bool(mongo_new_db)
+    settings.put_server(sid, rec)
+    log(f"local server {sid!r}: database " + (rec["mongo_dbpath"] or "new empty database in "
+                                              + os.path.join(settings.server_home(sid), "mongodb")))
+    own = os.path.join(settings.server_home(sid), "mongodb", "data")
+    if rec["mongo_dbpath"] and os.path.isdir(own):
+        log(f"note: the database an earlier launcher started for it is kept untouched: {own}")
+
+
+def ensure_db_choice(settings, sid):
+    """Before starting an existing server: records from 3.1.x have no database choice (3.1.1
+    started an empty MongoDB in the launcher's data dir). Detect the server's own data dir and
+    store it; when that is not possible, stop and ask (never create an empty one silently)."""
+    rec = settings.get_server(sid)
+    if rec.get("kind") != "existing" or "mongo_dbpath" in rec:
+        return rec
+    port = mongo_port_of(rec["dir"], rec.get("mongo_port") or 27017)
+    dbpath, new_db, note = resolve_db(
+        rec["dir"], port, interactive_hint=f"Local server tab: Database..., or `server set-db "
+                                           f"{sid} --mongo-dbpath DIR`")
+    rec.update(mongo_dbpath=dbpath, mongo_new_db=new_db)
+    settings.put_server(sid, rec)
+    log(f"local server {sid}: database " + (f"{dbpath} ({note})" if dbpath else note) + " — saved")
+    own = os.path.join(settings.server_home(sid), "mongodb", "data")
+    if dbpath and os.path.isdir(own):
+        log(f"note: the empty database launcher 3.1.x started for this server is no longer used "
+            f"(kept untouched): {own}")
+    return rec
 
 
 def build_plan(srv, values, osname, keep):
@@ -201,12 +315,32 @@ def build_plan(srv, values, osname, keep):
     return "\n".join(L)
 
 
-def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
+def build_server(settings, source, name=None, yes=False, sid=None, osname=None, game=None,
+                 version=None):
     """Build (or rebuild) the server described by patch source `source`'s [server] section.
-    A server previously built from the same source is rebuilt in place (config.json kept)."""
+    A server previously built from the same source is rebuilt in place (config.json kept).
+    game/version: the install it is for — its content hash is checked against the patch
+    source's [client:<version>] content_hash (a warning, Continue/Cancel).
+    One job at a time: the patch source and the server are locked while it runs; the patch
+    source must be installed (its repo cloned) first."""
+    import contextlib
     need_git()
+    prec = settings.get_patch(source)
+    if prec.get("status") != "installed":
+        die(f"patch source {source!r} is not installed yet — install it first (Patches tab: "
+            f"Install patch, or `patch-source install {source}`); its repo is cloned then")
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(ResourceLock(settings.patch_dir(source), "building a server",
+                                         "patch source"))
+        return _build_server(settings, source, name, yes, sid, osname, game, version, stack)
+
+
+def _build_server(settings, source, name, yes, sid, osname, game, version, stack):
     osname = osname or host_os()
     prec = settings.get_patch(source)
+    if game and version:
+        profiles.confirm_hashes(settings, prec.get("name") or source,
+                                profiles.rec_hashes(prec, version), game, version, yes)
     srv = profiles.server_cfg_of(prec.get("server_cfg"))
     if srv is None:
         srv = profiles.source_cfg(settings, source)["server"]
@@ -235,6 +369,26 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
                                   "commit": None, "source": source, "added": time.time(),
                                   "status": "not built", "problems": ["not built yet (Build)"]})
     home = settings.server_home(sid)
+    stack.enter_context(ResourceLock(home, "build", "local server"))
+    try:
+        return _build_locked(settings, source, srv, sid, old, home, osname, yes)
+    except BaseException as e:
+        try:
+            rec = settings.get_server(sid)
+            if rec.get("status") != "ready" or not os.path.isfile(
+                    os.path.join(server_dir(settings, sid), rec.get("artifact") or "-")):
+                rec.update(status="build failed",
+                           problems=[("cancelled" if str(e) == "cancelled" else
+                                      "build failed: " + str(e).splitlines()[0][:200])
+                                     + " — Build again, or Remove"],
+                           last_error=str(e)[-2000:])
+                settings.put_server(sid, rec)
+        except (SystemExit, Exception):
+            pass
+        raise
+
+
+def _build_locked(settings, source, srv, sid, old, home, osname, yes):
     target = server_dir(settings, sid)
     prepo = profiles.pdir(settings, source, "repo")
     values = {"server": target, "install": home, "stage": os.path.join(home, "stage"),
@@ -244,8 +398,6 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
     need = []
     if srv.get("java") and srv.get("build"):
         need.append("jdk")                     # gradle needs javac, not just a JRE
-    if any(c.lstrip().startswith(("python ", "python3 ")) for c in srv.get("build") or []):
-        need.append("python")
     if any(re.match(r'\s*(sh -c .*)?curl\b', c) for c in srv.get("build") or []):
         need.append("curl")
     ensure(need, settings.data_dir, java=srv.get("java"), yes=yes,
@@ -267,9 +419,9 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
         keep_cfg = os.path.join(home, "config.json.keep")
         import shutil
         shutil.copy2(os.path.join(target, "config.json"), keep_cfg)
-    rmtree(target)
+    remove_or_die(target, f"the old server checkout {target}")
     log(f"fetching server {srv['repo']} @ {srv['ref']}")
-    scommit = git_fetch(srv["repo"], srv["ref"], target)
+    scommit = git_fetch(srv["repo"], srv["ref"], target, "server")
     if srv.get("resources_repo"):
         rdir = contained(target, srv.get("resources_dir") or "resources", "resources_dir")
         if os.path.exists(rdir):
@@ -277,7 +429,7 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
                 die(f"{rdir} already exists in the server checkout")
             os.rmdir(rdir)
         log(f"fetching resources {srv['resources_repo']}")
-        git_fetch(srv["resources_repo"], srv.get("resources_ref"), rdir)
+        git_fetch(srv["resources_repo"], srv.get("resources_ref"), rdir, "resources")
     os.makedirs(values["stage"], exist_ok=True)
     run_steps(srv.get("build") or [], target, values, osname, "server")
     rmtree(values["stage"])
@@ -293,7 +445,7 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None):
     rec.update(artifact=srv["artifact"], java=srv.get("java"), commit=scommit,
                mongo_port=rec.get("mongo_port") or srv.get("mongo_port"),
                config_set=[[list(p), v] for p, v in srv.get("config_set") or []],
-               source=source, status="ready", problems=[], built=time.time())
+               source=source, status="ready", problems=[], built=time.time(), last_error=None)
     settings.put_server(sid, rec)
     if not settings.get_patch(source).get("server_id"):
         profiles.link_server(settings, source, sid)
@@ -310,14 +462,20 @@ def remove_server(settings, sid):
     if server_status(server_logs(settings, sid))["running"]:
         die(f"local server {sid!r} is running — stop it first")
     home = settings.server_home(sid)
-    rmtree(os.path.join(home, "logs"))
-    mdir = os.path.join(home, "mongodb")
-    if rec.get("kind") == "built":
-        rmtree(os.path.join(home, "server"))
-        rmtree(os.path.join(home, "stage"))
-        rmtree(mdir)
-    elif os.path.isdir(mdir):
-        log(f"kept the MongoDB data the launcher ran for this server: {mdir}")
+    with ResourceLock(home, "remove", "local server"):
+        remove_or_die(os.path.join(home, "logs"), "the server's logs")
+        mdir = os.path.join(home, "mongodb")
+        if rec.get("kind") == "built":
+            # also after a failed/cancelled build: whatever is left of the checkout goes
+            for d in ("server", "server.gipsl-new", "stage", "mongodb"):
+                remove_or_die(os.path.join(home, d), f"{d} of local server {sid}")
+            for f in ("config.json.keep",):
+                try:
+                    os.remove(os.path.join(home, f))
+                except OSError:
+                    pass
+        elif os.path.isdir(mdir):
+            log(f"kept the MongoDB data the launcher ran for this server: {mdir}")
     try:
         os.rmdir(home)
     except OSError:
@@ -339,7 +497,9 @@ def server_spec(settings, sid):
         return {"dir": rec["dir"], "artifact": rec["artifact"], "java": rec.get("java"),
                 "mongo_port": mongo_port_of(rec["dir"], rec.get("mongo_port") or 27017),
                 "config_set": [], "external": True, "logs": logs, "mongo_dir": mongo_dir,
-                "on_mongo_port": None}
+                "mongo_dbpath": rec.get("mongo_dbpath"),
+                "mongo_new_db": bool(rec.get("mongo_new_db")),
+                "mongo_choice": "mongo_dbpath" in rec, "on_mongo_port": None}
 
     def on_port(port):
         r = settings.get_server(sid)

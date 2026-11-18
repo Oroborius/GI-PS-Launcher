@@ -1,7 +1,10 @@
 """Config file formats (all untrusted input, validated strictly):
-- gameassets.cfg (mirror version folder; schema 1 and 2 — 2 adds pkg_version_md5)
-- gameassets-index.cfg (mirror root index; schema 1)
-- patcher.cfg (patch repo; schema 1 and 2 — 2 adds [client:X.Y.Z] fingerprints)
+- gameassets.cfg (mirror version folder; schema 1, 2, 3 — 2 adds pkg_version_md5, 3 adds the
+  content hashes: content_hash, content_files, modified, audio_hash:<Lang>)
+- gameassets-index.cfg (mirror root index; schema 1, 2 — 2 adds content_hash + modified per
+  version; written as 1 when no version has a hash, so older launchers can still read it)
+- patcher.cfg (patch repo; schema 1 and 2 — 2 adds [client:X.Y.Z] fingerprint and/or
+  content_hash)
 plus dispatch-address parsing and installed-version detection."""
 import configparser, json, os, re
 
@@ -9,12 +12,41 @@ from .common import (AUDIO_PACKS, DISPATCH_LISTEN, GAME_ID, PATCH_CFG, VERSION_R
                      check_keys, check_rel, check_schema, die, ini_read, is_ssh_url, set_names,
                      split_list, version_key)
 
-ASSET_SCHEMA = 2          # highest gameassets.cfg schema understood (and written by pack)
-INDEX_SCHEMA = 1          # gameassets-index.cfg
+ASSET_SCHEMA = 3          # highest gameassets.cfg schema understood (and written by pack)
+INDEX_SCHEMA = 2          # highest gameassets-index.cfg schema understood
 PATCH_SCHEMA = 2          # patcher.cfg
 LAYOUTS = ("chunked-7z", "multivolume-7z")
 CHUNK_NAME_RE = re.compile(r'^[\w.\-]+\.c\d+\.7z$')
 MD5_RE = re.compile(r'[0-9a-f]{32}')
+HASH_RE = re.compile(r'sha256:[0-9a-f]{64}')
+
+
+def ini_read_eq(text, where):
+    """gameassets.cfg reader: only '=' separates key and value, so keys may contain ':'
+    (audio_hash:English = sha256:...). Every gameassets.cfg written by pack uses ' = '."""
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";",),
+                                   strict=True, default_section="\0no-defaults",
+                                   delimiters=("=",))
+    try:
+        cp.read_string(text, source=where)
+    except configparser.Error as e:
+        die(f"{where}: not a valid INI file: {e}")
+    return cp
+
+
+def parse_bool(v, what):
+    v = (v or "").strip().lower()
+    if v not in ("true", "false"):
+        die(f"{what}: must be true or false, got {v!r}")
+    return v == "true"
+
+
+def parse_hash(v, what):
+    v = (v or "").strip().lower()
+    if not HASH_RE.fullmatch(v):
+        die(f"{what}: must be 'sha256:<64 hex digits>', got {v!r}")
+    return v
 
 
 # ================================================================= gameassets.cfg
@@ -38,13 +70,16 @@ def parse_index(text, setname):
 
 def parse_asset_cfg(text, where):
     """Validate a gameassets.cfg (untrusted: it comes from the mirror). Returns a dict."""
-    cp = ini_read(text, where)
+    cp = ini_read_eq(text, where)
     schema = check_schema(cp, "gameassets", where, ASSET_SCHEMA)
     g = cp["gameassets"]
     keys = ["schema", "game", "region", "version", "layout", "unpatched", "languages",
             "sets", "total_size", "created", "packer"]
     if schema >= 2:
         keys.append("pkg_version_md5")
+    if schema >= 3:
+        keys += ["content_hash", "content_files", "modified"] + \
+            [f"audio_hash:{l}".lower() for l in AUDIO_PACKS]     # configparser lower-cases keys
     check_keys(g, keys, ("game", "region", "version", "layout", "unpatched", "sets"), where)
     if g["game"].strip() != GAME_ID:
         die(f"{where}: game = {g['game']!r}, this tool handles {GAME_ID}")
@@ -105,14 +140,33 @@ def parse_asset_cfg(text, where):
     if ts:
         if not ts.isdigit() or int(ts) != sum(x["size"] for x in out_sets):
             die(f"{where}: total_size {ts} != sum of set sizes")
+    content_hash, content_files, modified, audio_hash = None, None, None, {}
+    if schema >= 3:
+        if g.get("content_hash", "").strip():
+            content_hash = parse_hash(g["content_hash"], f"{where}: content_hash")
+            cf = g.get("content_files", "").strip()
+            if not cf.isdigit():
+                die(f"{where}: content_files must be a number (with content_hash)")
+            content_files = int(cf)
+            modified = parse_bool(g.get("modified", ""), f"{where}: modified")
+        elif any(g.get(k, "").strip() for k in ("content_files", "modified")):
+            die(f"{where}: content_files/modified need content_hash")
+        for l in AUDIO_PACKS:
+            v = g.get(f"audio_hash:{l}", "").strip()
+            if v:
+                if l not in langs:
+                    die(f"{where}: audio_hash:{l} for a language the mirror does not have")
+                audio_hash[l] = parse_hash(v, f"{where}: audio_hash:{l}")
     return {"schema": schema, "version": version, "region": region, "layout": layout,
             "languages": langs, "sets": out_sets, "created": g.get("created", "").strip(),
             "packer": g.get("packer", "").strip(), "pkg_version_md5": pkg_md5,
-            "total_size": sum(x["size"] for x in out_sets)}
+            "total_size": sum(x["size"] for x in out_sets), "content_hash": content_hash,
+            "content_files": content_files, "modified": modified, "audio_hash": audio_hash}
 
 
-def render_asset_cfg(version, region, layout, sets, created, pkg_md5=None):
-    """sets: [(name, chunks, size)] with 'game' first. Deterministic output (schema 2)."""
+def render_asset_cfg(version, region, layout, sets, created, pkg_md5=None, content=None):
+    """sets: [(name, chunks, size)] with 'game' first. Deterministic output (schema 3).
+    content: {content_hash, content_files, modified, audio: {Lang: hash}} or None."""
     langs = [s[6:] for s, _, _ in sets if s != "game"]
     lines = ["[gameassets]", f"schema = {ASSET_SCHEMA}", f"game = {GAME_ID}",
              f"region = {region}", f"version = {version}", f"layout = {layout}",
@@ -122,6 +176,14 @@ def render_asset_cfg(version, region, layout, sets, created, pkg_md5=None):
              f"packer = {PACKER_ID}"]
     if pkg_md5:
         lines.append(f"pkg_version_md5 = {pkg_md5}")
+    if content and content.get("content_hash"):
+        lines += [f"content_hash = {content['content_hash']}",
+                  f"content_files = {int(content['content_files'])}",
+                  f"modified = {'true' if content.get('modified') else 'false'}"]
+        for l in langs:
+            h = (content.get("audio") or {}).get(l)
+            if h:
+                lines.append(f"audio_hash:{l} = {h}")
     lines.append("")
     for s, n, sz in sets:
         lines.append(f"[set:{s}]")
@@ -129,6 +191,22 @@ def render_asset_cfg(version, region, layout, sets, created, pkg_md5=None):
             lines.append(f"index = {s}/INDEX")
         lines += [f"chunks = {n}", f"size = {sz}", ""]
     return "\n".join(lines)
+
+
+def asset_cfg_content(text):
+    """content_hash/content_files/modified/audio_hash:* of an existing cfg text (lenient; used
+    to carry them forward through `pack --cfg-only` and `repack`), or None."""
+    def one(k):
+        m = re.search(r'^\s*' + re.escape(k) + r'\s*=\s*(\S+)\s*$', text or "", re.M)
+        return m.group(1) if m else None
+    h = (one("content_hash") or "").lower()
+    if not HASH_RE.fullmatch(h):
+        return None
+    cf = one("content_files") or ""
+    return {"content_hash": h, "content_files": int(cf) if cf.isdigit() else 0,
+            "modified": (one("modified") or "").lower() == "true",
+            "audio": {l: v.lower() for l in AUDIO_PACKS
+                      if (v := one(f"audio_hash:{l}")) and HASH_RE.fullmatch(v.lower())}}
 
 
 def asset_cfg_pkg_md5(text):
@@ -142,7 +220,7 @@ def parse_root_index(text, where):
     """Mirror root index: [index] schema/game/region + [version:X.Y.Z] path/languages/size.
     Returns [{version, path, languages, total_size}] sorted by version."""
     cp = ini_read(text, where)
-    check_schema(cp, "index", where, INDEX_SCHEMA)
+    schema = check_schema(cp, "index", where, INDEX_SCHEMA)
     ix = cp["index"]
     check_keys(ix, ("schema", "game", "region"), ("game", "region"), where)
     if ix["game"].strip() != GAME_ID:
@@ -157,7 +235,8 @@ def parse_root_index(text, where):
             die(f"{where}: unexpected section [{s}]")
         v = s[8:]
         sec = cp[s]
-        check_keys(sec, ("path", "languages", "total_size"), ("path",), where)
+        check_keys(sec, ("path", "languages", "total_size")
+                   + (("content_hash", "modified") if schema >= 2 else ()), ("path",), where)
         path = sec["path"].strip()
         if path != f"{v}/":             # untrusted: never follow an arbitrary path
             die(f"{where}: [{s}] path must be {v}/, got {path!r}")
@@ -168,24 +247,35 @@ def parse_root_index(text, where):
         ts = sec.get("total_size", "").strip()
         if ts and not ts.isdigit():
             die(f"{where}: [{s}] total_size must be a number")
+        ch = sec.get("content_hash", "").strip()
+        mod = sec.get("modified", "").strip()
         out.append({"version": v, "path": path, "languages": langs,
-                    "total_size": int(ts) if ts else None})
+                    "total_size": int(ts) if ts else None,
+                    "content_hash": parse_hash(ch, f"{where}: [{s}] content_hash") if ch else None,
+                    "modified": parse_bool(mod, f"{where}: [{s}] modified") if mod else None})
     out.sort(key=lambda e: version_key(e["version"]))
     return out
 
 
 def render_root_index(entries, region="global"):
-    lines = ["[index]", f"schema = {INDEX_SCHEMA}", f"game = {GAME_ID}", f"region = {region}", ""]
+    """Schema 2 only when some version has a content hash (schema 1 stays readable by launchers
+    before 3.2)."""
+    v2 = any(e.get("content_hash") for e in entries)
+    lines = ["[index]", f"schema = {2 if v2 else 1}", f"game = {GAME_ID}", f"region = {region}", ""]
     for e in sorted(entries, key=lambda e: version_key(e["version"])):
         lines += [f"[version:{e['version']}]", f"path = {e['version']}/",
                   f"languages = {', '.join(e['languages'])}",
-                  f"total_size = {e['total_size']}", ""]
+                  f"total_size = {e['total_size']}"]
+        if e.get("content_hash"):
+            lines += [f"content_hash = {e['content_hash']}",
+                      f"modified = {'true' if e.get('modified') else 'false'}"]
+        lines.append("")
     return "\n".join(lines)
 
 
 # ================================================================= patcher.cfg
 PATCH_TYPES = {"astrolabe-dll"}
-PLACEHOLDERS = ("repo", "server", "stage", "game", "install", "tools")
+PLACEHOLDERS = ("repo", "server", "stage", "game", "install", "tools", "python")
 SRC_PREFIXES = ("repo", "server", "stage")
 # HoYo binaries a patch repo must never ship (checked on every destination name)
 HOYO_BINARIES = {"genshinimpact.exe", "yuanshen.exe", "unityplayer.dll", "mhypbase.dll",
@@ -366,7 +456,7 @@ def load_patch_cfg(path, text=None):
            "patch_type": p["patch_type"].strip(),
            "dispatch_default": parse_dispatch(p.get("dispatch_default", DISPATCH_LISTEN),
                                               f"{where} dispatch_default")["url"],
-           "server": None, "platforms": {}, "clients": {}}
+           "server": None, "platforms": {}, "clients": {}, "content_hashes": {}}
     for v in cfg["client_versions"]:
         if not VERSION_RE.match(v):
             die(f"{where}: bad client version {v!r}")
@@ -376,9 +466,15 @@ def load_patch_cfg(path, text=None):
         v = s[7:]
         if v not in cfg["client_versions"]:
             die(f"{where}: [{s}] names a version not in client_versions")
-        check_keys(cp[s], ("fingerprint",), ("fingerprint",), where)
+        check_keys(cp[s], ("fingerprint", "content_hash"), (), where)
+        if not cp[s].get("fingerprint", "").strip() and not cp[s].get("content_hash", "").strip():
+            die(f"{where}: [{s}] needs a fingerprint and/or a content_hash")
         cfg["clients"][v] = [parse_fingerprint(x, f"{where} [{s}]")
-                             for x in split_list(cp[s]["fingerprint"])]
+                             for x in split_list(cp[s].get("fingerprint", ""))]
+        hs = [parse_hash(x, f"{where} [{s}] content_hash")
+              for x in split_list(cp[s].get("content_hash", ""))]
+        if hs:
+            cfg["content_hashes"][v] = hs
     if cfg["patch_type"] not in PATCH_TYPES:
         die(f"{where}: patch_type {cfg['patch_type']!r} not supported "
             f"(known: {', '.join(sorted(PATCH_TYPES))}) — update the launcher?")
@@ -463,17 +559,23 @@ def load_patch_cfg(path, text=None):
 
 
 # ================================================================= installed game
-def detect_installed(game, override=None):
-    """(version, where-from, region)."""
+def detect_installed(game, override=None, quiet=False):
+    """(version, where-from, region). quiet: raise LauncherError without logging an ERROR
+    (list refreshes: "no version yet" is a normal state there, e.g. mid-download)."""
+    def _die(msg):
+        if quiet:
+            from .common import LauncherError
+            raise LauncherError(msg)
+        die(msg)
     if os.path.isfile(os.path.join(game, "GenshinImpact.exe")):
         region, data = "global", "GenshinImpact_Data"
     elif os.path.isfile(os.path.join(game, "YuanShen.exe")):
         region, data = "cn", "YuanShen_Data"
     else:
-        die(f"{game} has neither GenshinImpact.exe nor YuanShen.exe — not a game directory")
+        _die(f"{game} has neither GenshinImpact.exe nor YuanShen.exe — not a game directory")
     if override:
         if not VERSION_RE.match(override):
-            die(f"bad --game-version {override!r}")
+            _die(f"bad --game-version {override!r}")
         return override, "--game-version", region
     ini = os.path.join(game, "config.ini")
     if os.path.isfile(ini):
@@ -500,5 +602,5 @@ def detect_installed(game, override=None):
             m = re.match(r'\s*(\d+\.\d+(?:\.\d+)?)', fh.read(64))
         if m:
             return m.group(1), f"{data}/Persistent/ScriptVersion", region
-    die("can't tell the installed game version (no config.ini game_version, "
+    _die("can't tell the installed game version (no config.ini game_version, "
         ".GenshinManager.json or Persistent/ScriptVersion) — pass --game-version X.Y.Z")

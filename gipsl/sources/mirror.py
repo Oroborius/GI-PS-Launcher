@@ -140,7 +140,8 @@ def list_mirror_versions(url):
     itext = m.read(INDEX_CFG)
     if itext is not None:
         return [{"version": e["version"], "url": m.child(e["version"]).where(),
-                 "languages": e["languages"], "total_size": e["total_size"]}
+                 "languages": e["languages"], "total_size": e["total_size"],
+                 "content_hash": e.get("content_hash"), "modified": e.get("modified")}
                 for e in parse_root_index(itext, m.where(INDEX_CFG))]
     text = m.read(ASSET_CFG)
     if text is None:
@@ -148,13 +149,15 @@ def list_mirror_versions(url):
             f"folder) — not a mirror")
     c = parse_asset_cfg(text, m.where(ASSET_CFG))
     return [{"version": c["version"], "url": m.where(), "languages": c["languages"],
-             "total_size": c["total_size"]}]
+             "total_size": c["total_size"], "content_hash": c.get("content_hash"),
+             "modified": c.get("modified")}]
 
 
 def download_custom(url, want_version, audio, outdir, verify=True, data_dir=None, yes=False,
-                    force=False):
+                    force=False, settings=None):
     """A mirror version -> <outdir>/<version>/. Before any chunk: size + free space, confirmed
-    (GUI dialog / terminal) unless yes; too little space is refused unless force."""
+    (GUI dialog / terminal) unless yes; too little space is refused unless force. A schema-3
+    mirror's content hash is checked afterwards (and recorded in settings, when given)."""
     from ..deps import ensure
     from ..settings import default_data_dir
     ensure(["7z"] + (["rsync"] if is_ssh_url(url) else []), data_dir or default_data_dir(),
@@ -171,7 +174,10 @@ def download_custom(url, want_version, audio, outdir, verify=True, data_dir=None
             f"{', '.join(cfg['languages']) or 'none'}")
     log(f"mirror {m.where()}: {GAME_ID} {version} ({cfg['region']}), layout {cfg['layout']}, "
         f"languages {', '.join(cfg['languages']) or 'none'}"
-        + (f", packed {cfg['created']}" if cfg["created"] else ""))
+        + (f", packed {cfg['created']}" if cfg["created"] else "")
+        + (f", content {cfg['content_hash']} ("
+           + ("modified" if cfg["modified"] else "official files") + ")"
+           if cfg.get("content_hash") else ""))
     sets = [s for s in cfg["sets"] if s["name"] == "game" or s["name"][6:] in langs]
     # read and cross-check every INDEX before downloading anything
     plans = []
@@ -209,7 +215,7 @@ def download_custom(url, want_version, audio, outdir, verify=True, data_dir=None
         log(f"resuming: {human(ov.done)} of {human(total)} already here")
     with ov:
         verdir = _fetch_sets(m, plans, stage, verdir, version, ov)
-        return _finish(cfg, verdir, version, langs, stage, verify, ov)
+        return _finish(cfg, verdir, version, langs, stage, verify, ov, settings, m.where())
 
 
 def resume_bytes(stage, plans, version):
@@ -321,7 +327,7 @@ def _fetch_sets(m, plans, stage, verdir, version, ov):
     return verdir
 
 
-def _finish(cfg, verdir, version, langs, stage, verify, ov):
+def _finish(cfg, verdir, version, langs, stage, verify, ov, settings=None, where=""):
     ov.set_step("finishing")
     rmtree(stage)
     _flatten_single_subdir(verdir)
@@ -344,11 +350,63 @@ def _finish(cfg, verdir, version, langs, stage, verify, ov):
     elif cfg["schema"] < 2:
         log("NOTE: schema-1 mirror (no pkg_version_md5): pkg_version itself can't be checked")
     write_config_ini(verdir, version)
+    has_hash = bool(cfg.get("content_hash"))
     if verify:
-        if os.path.isfile(pv):
+        if has_hash and cfg.get("modified"):
+            # a modified mirror differs from pkg_version on purpose: its content hash is the
+            # check (pkg_version differences are listed for information only)
+            ov.set_step("verifying (content hash)")
+            check_content_hash(cfg, verdir, langs, settings, where, full=True)
+        elif os.path.isfile(pv):
             ov.set_step("verifying")
             verify_or_die(verdir, what="mirror download")
+            if has_hash:
+                check_content_hash(cfg, verdir, langs, settings, where, full=False)
+        elif has_hash:
+            ov.set_step("verifying (content hash)")
+            check_content_hash(cfg, verdir, langs, settings, where, full=True)
         else:
             log("WARNING: the mirror's game has no pkg_version — files can't be verified")
+    elif has_hash:
+        log("NOTE: --no-verify: the content hash was not checked")
     ov.set_step("done")
     return verdir, version
+
+
+def check_content_hash(cfg, game, langs, settings=None, where="", full=True):
+    """The installed game must have the content hash (and per-voice-over hashes) the mirror's
+    gameassets.cfg names; a mismatch means a corrupt or inconsistent download. full=False:
+    pkg_version was just verified file by file, so the fast path is exact once no extra
+    (unlisted, counted) files are present."""
+    from .. import contenthash as ch
+    cdir = ch.cache_dir_of(settings) if settings is not None else None
+    if full:
+        r = ch.compute(cdir, game, "hashing")
+    else:
+        extra = ch.extra_files(game)
+        if extra:
+            die(f"the download has {len(extra)} file(s) that pkg_version does not list "
+                f"({', '.join(extra[:5])}) but the mirror says it holds official files — "
+                f"mirror inconsistent; not trusting this download")
+        r = ch.from_pkg_version(game)
+        ch.seed_cache_from_pv(game, cdir)       # verified md5s: the next scan reads nothing
+        r["modified"], r["method"] = False, "pkg_version (after md5 verify)"
+    bad = []
+    if r["content_hash"] != cfg["content_hash"]:
+        bad.append(f"game files: {r['content_hash']} != {cfg['content_hash']} (gameassets.cfg)")
+    for l in langs:
+        want = (cfg.get("audio_hash") or {}).get(l)
+        if want and r["audio"].get(l) != want:
+            bad.append(f"voice-over {l}: {r['audio'].get(l) or 'missing'} != {want}")
+    if bad:
+        for line in ch.describe(r)[:40]:
+            log(line)
+        die("content hash mismatch after the download — the download is corrupt or the mirror "
+            "is inconsistent:\n  " + "\n  ".join(bad) + "\n(delete the version folder and "
+            "download it again)")
+    log(f"content hash OK: {r['content_hash']} ({r['content_files']} files"
+        + (", modified mirror" if cfg.get("modified") else ", official files") + ")")
+    if settings is not None:
+        ch.record(settings, game, r, verified=True, source=f"mirror {where}".strip(),
+                  modified=bool(cfg.get("modified")))
+    return r

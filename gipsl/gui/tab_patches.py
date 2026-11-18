@@ -56,12 +56,17 @@ class PatchesTab:
         self.btns = ttk.Frame(b)
         self.btns.pack(fill="x", pady=(8, 0))
         ttk.Button(self.btns, text="Install patch", command=lambda: self.install(False)).pack(fill="x")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_buttons())
         ttk.Button(self.btns, text="Update", command=lambda: self.install(True)).pack(fill="x", pady=4)
         ttk.Button(self.btns, text="Remove", command=self.remove).pack(fill="x")
         self.host = tk.BooleanVar(value=False)
-        ttk.Checkbutton(self.btns, text="Also host this server\nlocally (build it)",
-                        variable=self.host).pack(anchor="w", pady=(10, 2))
-        ttk.Button(self.btns, text="Build local server", command=self.build_server).pack(
+        self.host_cb = ttk.Checkbutton(self.btns, text="Also host this server\nlocally (build it)",
+                                       variable=self.host)
+        self.host_cb.pack(anchor="w", pady=(10, 2))
+        self.build_btn = ttk.Button(self.btns, text="Build local server", command=self.build_server)
+        self.build_btn.pack(fill="x", pady=(4, 0))
+        self.busy_text = tk.StringVar()
+        WrapLabel(self.btns, textvariable=self.busy_text, style="Hint.TLabel", minwrap=150).pack(
             fill="x", pady=(4, 0))
 
     def _show_hint(self, on):
@@ -92,12 +97,34 @@ class PatchesTab:
             sid = r.get("server_id")
             local = (srvs[sid].get("name") or sid) if sid in srvs else \
                 ("can build" if r.get("has_server") else "-")
+            busy = self.c.busy_with(f"patch:{pid}", f"build:{pid}")
             self.tree.insert("", "end", iid=pid, values=(
-                pid, r.get("name"), r.get("status"), ", ".join(r.get("client_versions") or []),
+                pid, r.get("name"), f"busy: {busy}" if busy else r.get("status"), ", ".join(r.get("client_versions") or []),
                 r.get("dispatch_default") or "", local, (r.get("commit") or "")[:10],
                 (r.get("url") or "") + (f" @ {r['ref']}" if r.get("ref") else "")))
         if sel and sel in srcs:
             self.tree.selection_set(sel)
+        self.update_buttons()
+
+    def update_buttons(self):
+        """'Build local server' / 'Also host' only for an installed (cloned) patch source with
+        a [server] section and no job of its own running; a running job shows 'busy'."""
+        pid = self.selected()
+        rec = self.c.patch_sources().get(pid) if pid else None
+        busy = self.c.busy_with(f"patch:{pid}", f"build:{pid}") if pid else None
+        ready = bool(rec) and rec.get("status") == "installed" and rec.get("has_server") \
+            and not busy
+        try:
+            self.build_btn.configure(state="normal" if ready else "disabled")
+            self.host_cb.configure(state="normal" if ready else "disabled")
+            if not ready:
+                self.host.set(False)
+        except (tk.TclError, AttributeError):
+            pass
+        self.busy_text.set(f"busy: {busy}" if busy else
+                           ("" if not rec or rec.get("status") == "installed" else
+                            "Install the patch first — then its server can be built."
+                            if rec.get("has_server") else ""))
 
     def selected(self):
         s = self.tree.selection()
@@ -132,7 +159,10 @@ class PatchesTab:
                                       "an existing server on the Local server tab.")
             return
         self.app.start_job(("update " if update else "install ") + pid, self.c.patch_install,
-                           pid, self.version.get(), update, host)
+                           pid, self.version.get(), update, host,
+                           locks=(f"patch:{pid}",) + ((f"build:{pid}",) if host else ()),
+                           on_done=lambda j: self.update_buttons())
+        self.update_buttons()
 
     def build_server(self):
         pid = self.selected()
@@ -144,7 +174,15 @@ class PatchesTab:
                                                  "server. Add an existing server on the Local "
                                                  "server tab instead.")
             return
-        self.app.start_job("build server from " + pid, self.c.server_build, pid)
+        if self.c.patch_sources()[pid].get("status") != "installed":
+            self.app.error("Build local server", "Install this patch source first (Install "
+                                                 "patch) — its repo is cloned then; the server "
+                                                 "can't be built before that.")
+            return
+        self.app.start_job("build server from " + pid, self.c.server_build, pid, None,
+                           self.version.get() or None, locks=(f"patch:{pid}", f"build:{pid}"),
+                           on_done=lambda j: self.update_buttons())
+        self.update_buttons()
 
     def remove(self):
         pid = self.selected()
@@ -152,4 +190,5 @@ class PatchesTab:
                                 f"Remove patch source {pid}? Its checkout and prepared patch "
                                 f"files are deleted; games it patched get their stock files "
                                 f"back. Local servers are kept."):
-            self.app.start_job("remove " + pid, self.c.patch_remove, pid)
+            self.app.start_job("remove " + pid, self.c.patch_remove, pid,
+                               locks=(f"patch:{pid}", f"build:{pid}"))

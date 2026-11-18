@@ -223,6 +223,12 @@ def ensure_mongo(spec):
     if spec.get("external") and port_up(f"127.0.0.1:{base}"):
         log(f"using the MongoDB already listening on 127.0.0.1:{base} (from the server's config.json)")
         return base, None
+    if spec.get("external") and spec.get("mongo_dbpath"):
+        return _mongo_on_dbpath(spec, base)
+    if spec.get("external") and not spec.get("mongo_new_db"):
+        die(f"nothing runs on MongoDB port {base} and no database is chosen for this existing "
+            f"server — choose its data dir (Local server tab: Database..., or `server set-db ID "
+            f"--mongo-dbpath DIR`); the launcher never starts an empty database for it on its own")
     pidf = os.path.join(mdir, "mongod.pid")
     pid, port = read_pidfile(pidf)
     if pid and port and pid_alive(pid) and port_up(f"127.0.0.1:{port}"):
@@ -254,6 +260,41 @@ def ensure_mongo(spec):
     return port, p
 
 
+
+
+def _mongo_on_dbpath(spec, port):
+    """mongod on an existing server's own data dir, exactly on its config.json port. The pid
+    file and log stay in the launcher's home (nothing is added to the data dir but what mongod
+    itself writes)."""
+    dbpath = spec["mongo_dbpath"]
+    mdir, logs = spec["mongo_dir"], spec["logs"]
+    if not os.path.isdir(dbpath):
+        die(f"the server's MongoDB data dir {dbpath} is gone — choose it again (Database...)")
+    pidf = os.path.join(mdir, "mongod.pid")
+    pid, pport = read_pidfile(pidf)
+    if pid and pport == port and pid_alive(pid) and port_up(f"127.0.0.1:{port}"):
+        log(f"MongoDB already running (pid {pid}, port {port})")
+        return port, None
+    mongod = shutil.which("mongod")
+    if not mongod:
+        die(f"MongoDB is required by LunaGC but `mongod` was not found — {MONGO_HINT}")
+    if os.path.exists(os.path.join(dbpath, "mongod.lock")) and \
+            os.path.getsize(os.path.join(dbpath, "mongod.lock")) > 0:
+        log(f"note: {dbpath}/mongod.lock is not empty (another mongod, or an unclean stop) — "
+            f"mongod will refuse if it is still in use")
+    os.makedirs(mdir, exist_ok=True)
+    os.makedirs(logs, exist_ok=True)
+    cmd = [mongod, "--dbpath", dbpath, "--port", str(port), "--bind_ip", "127.0.0.1",
+           "--logpath", os.path.join(logs, "mongod.log"), "--logappend"]
+    log("mongo$ " + " ".join(cmd) + "   (the server's existing database)")
+    p = popen_hidden(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.STDOUT, **bg_flags())
+    if not wait_port(f"127.0.0.1:{port}", 60, p):
+        stop_mongo(p, port)
+        die(f"mongod did not come up on {port} with --dbpath {dbpath} — see {logs}/mongod.log")
+    with open(pidf, "w") as fh:
+        fh.write(f"{p.pid} {port}\n")
+    return port, p
 
 
 def apply_server_config(cfgjson, mport, config_set):

@@ -27,6 +27,7 @@ def child_env(settings):
 def start_local_server(settings, sid, wait=300):
     """Start local server `sid`'s supervisor in the background unless it runs. Returns the
     dispatch address it serves."""
+    localservers.ensure_db_choice(settings, sid)
     spec = localservers.server_spec(settings, sid)
     from .deps import ensure
     mongo_up = spec.get("external") and port_up(f"127.0.0.1:{spec['mongo_port']}")
@@ -115,21 +116,25 @@ def offer_start(settings, pid, d, start_server=None, server=None, wait=300):
 
 
 def preflight(settings, version, pid, dispatch=None, osname=None, start_server=None, server=None,
-              wait=300):
-    """Everything a launch needs that may require the user's consent (the start-the-local-
-    server offer, dependency installs), run in the foreground job before the detached `run`
-    process is started. Returns the started local server's id (or None)."""
+              wait=300, yes=False):
+    """Everything a launch needs that may require the user's consent (the content-hash
+    warning, the start-the-local-server offer, dependency installs), run in the foreground job
+    before the detached `run` process is started (which then gets --hash-ok). Returns the
+    started local server's id (or None)."""
     from .deps import ensure
     osname = osname or profiles.host_os()
-    settings.get_patch(pid)
+    rec = settings.get_patch(pid)
     d = target(settings, pid, dispatch)
-    library.game_dir(settings, version)
+    game = library.game_dir(settings, version)
+    ver = library.version_of(settings, game)
+    profiles.confirm_hashes(settings, rec.get("name") or pid, profiles.rec_hashes(rec, ver), game,
+                            ver, yes)
     need = []
     if osname == "linux":
         tools = profiles.pdir(settings, pid, "tools")
         if not os.path.isfile(os.path.join(tools, "bin", "hostredirect.so")):
             need.append("gcc")
-        need.append("python")                   # the security-file stand-in is a Python script
+        # the security-file stand-in runs in the launcher's own Python (python_cmd)
     ensure(need, settings.data_dir, what="this launch")
     return offer_start(settings, pid, d, start_server, server, wait)
 
@@ -145,9 +150,11 @@ def forwarder_cmd(settings, listen, d):
 
 
 def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osname=None,
-           start_server=None, server=None):
+           start_server=None, server=None, yes=False, hash_ok=False):
     """start_server: None = offer (terminal only; no terminal = No), True/False = decided (the
-    GUI decides in preflight and passes False here). server: which local server to offer."""
+    GUI decides in preflight and passes False here). server: which local server to offer.
+    yes: continue past a content-hash warning; hash_ok: the check was done already (GUI
+    preflight)."""
     osname = osname or profiles.host_os()
     game = library.game_dir(settings, version)
     rec = settings.get_patch(pid)
@@ -157,6 +164,9 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
         log(w)
     if not ok:
         die(f"patch source {pid!r} is not compatible with the {ver} install at {game}")
+    if not hash_ok:
+        profiles.confirm_hashes(settings, rec.get("name") or pid, profiles.rec_hashes(rec, ver),
+                                game, ver, yes)
     listen = settings["listen"]
     d = target(settings, pid, dispatch)
     # patch on launch: the source's files in, anything else back to stock

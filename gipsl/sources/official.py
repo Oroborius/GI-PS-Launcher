@@ -256,5 +256,11 @@ def _finish_official(version, library, verdir, verify):
     write_config_ini(verdir, real)
     if verify:
         verify_or_die(verdir, what="official download")
+        try:                                     # verified md5s: later hash checks read nothing
+            from .. import contenthash as ch
+            from ..settings import default_data_dir
+            ch.seed_cache_from_pv(verdir, os.path.join(default_data_dir(), "cache", "contenthash"))
+        except Exception as e:
+            log(f"note: content-hash cache not seeded ({e})")
     log(f"done: clean {real} install at {verdir}")
     return verdir, real

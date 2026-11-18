@@ -18,7 +18,9 @@ hosting a server yourself (optional, independent of the above):
   server start|stop|cmd <id>                 background server, console commands
   run -v 7.0.0 --patch <id>                  local default 127.0.0.1:8088: offers to start it
 mirrors:
-  pack SRC <root>/<ver>   repack <root>/<ver>   index <root>   mirror add <url>
+  hash GAME_DIR                              content hash of an install (for patcher.cfg / mirrors)
+  pack GAME_DIR OUT_ROOT                     -> OUT_ROOT/<ver>/ + OUT_ROOT/gameassets-index.cfg
+  repack <root>/<ver>   index <root>   mirror add <url>
 """
 
 
@@ -90,7 +92,7 @@ def cmd_download(a):
             die("--with-videos applies to the official source only")
         from .sources.mirror import download_custom
         download_custom(a.url, a.version, a.audio, lib, verify=not a.no_verify, yes=a.yes,
-                        force=a.force)
+                        force=a.force, settings=st)
     else:
         from .sources.official import download_official
         version = a.version or "latest"
@@ -115,8 +117,26 @@ def cmd_verify(a):
         sys.exit(1)
 
 
+def cmd_hash(a):
+    st = _settings(a)
+    from . import contenthash as ch, library
+    game = library.game_dir(st, a.game) if not os.path.isdir(a.game) else os.path.abspath(a.game)
+    if a.fast:
+        r = ch.from_pkg_version(game)
+    else:
+        r = ch.compute(None if a.no_cache else ch.cache_dir_of(st), game)
+    if a.json:
+        import json
+        print(json.dumps(r, indent=1, sort_keys=True))
+        return
+    for line in ch.describe(r):
+        print(line)
+    if not a.fast:
+        print(f"\nfor patcher.cfg:  [client:<version>]  content_hash = {r['content_hash']}")
+
+
 def cmd_pack(a):
-    from .pack import pack, write_asset_cfg, update_parent_index
+    from .pack import pack, pack_for_mirror, write_asset_cfg, update_parent_index
     if a.cfg_only:
         if len(a.dirs) != 1:
             die("usage: pack --cfg-only OUT_DIR [-v VER]")
@@ -135,13 +155,31 @@ def cmd_pack(a):
             die(str(e))
         return
     if len(a.dirs) != 2:
-        die("usage: pack SRC_DIR OUT_DIR [options]   or   pack --cfg-only OUT_DIR")
+        die("usage: pack GAME_DIR OUT_ROOT [options]   or   pack --cfg-only OUT_DIR")
     src, out = a.dirs
-    version = a.version or os.path.basename(os.path.realpath(src).rstrip(os.sep))
     if a.chunk <= 0:
         die("--chunk must be > 0")
+    if a.delete_source and not a.i_understand_this_deletes_the_game:
+        die("--delete-source deletes the game being packed (file by file, once each chunk is "
+            "verified) — it is for mirror maintenance only. Add "
+            "--i-understand-this-deletes-the-game if that is really what you want.")
+    from . import contenthash as ch
+    st = _settings(a)
+    langs = parse_audio(a.languages) if a.languages else None
+    cache = ch.cache_dir_of(st)
+    base = os.path.basename(os.path.realpath(out).rstrip(os.sep))
     try:
-        pack(src, out, version, a.chunk, a.min_free, a.delete_source, a.level)
+        if VERSION_RE.match(base) or a.delete_source:
+            # OUT is the version folder itself (mirror maintenance layout <root>/<X.Y.Z>)
+            if not VERSION_RE.match(base):
+                die("--delete-source needs OUT_DIR = <root>/<X.Y.Z> (the version folder)")
+            version = a.version or base
+            if a.delete_source:
+                log("WARNING: --delete-source: each chunk's source files are DELETED once the "
+                    "chunk is verified")
+            pack(src, out, version, a.chunk, a.min_free, a.delete_source, a.level, langs, cache)
+        else:
+            pack_for_mirror(src, out, a.version, a.level, a.chunk, langs, cache, a.min_free)
     except (PackError, OSError, subprocess.SubprocessError) as e:
         die(f"{e}\nstopped; fix the cause and re-run the same command to resume.")
 
@@ -209,10 +247,11 @@ def cmd_patch_source(a):
         game = library.game_dir(st, version)
         ver = library.version_of(st, game)
         ok = profiles.install_source(st, pid, game, ver, a.platform if a.platform != "auto" else None,
-                                     a.yes, update=a.action == "update")
+                                     a.yes, update=a.action == "update", runner=a.runner,
+                                     prefix=a.prefix, fresh_runtime=a.fresh_runtime)
         if not ok:
             sys.exit(1)
-        if a.host_server and not localservers.build_server(st, pid, yes=a.yes):
+        if a.host_server and not localservers.build_server(st, pid, yes=True):
             sys.exit(1)
     elif a.action == "link":
         profiles.link_server(st, _pick_patch(st, a.target), a.server or None)
@@ -227,13 +266,29 @@ def cmd_server(a):
     act = a.action
     if act == "add-existing":
         if not a.target:
-            die("usage: server add-existing PATH [--name N] [--jar X.jar] [--java N] [--link SOURCE]")
-        localservers.add_existing(st, a.target, a.name, a.jar, a.java, a.link)
+            die("usage: server add-existing PATH [--name N] [--jar X.jar] [--java N] [--link SOURCE] "
+                "[--mongo-dbpath DIR | --mongo-new-db]")
+        localservers.add_existing(st, a.target, a.name, a.jar, a.java, a.link,
+                                  mongo_dbpath=a.mongo_dbpath, mongo_new_db=a.mongo_new_db)
+    elif act == "set-db":
+        if not a.target or not (a.mongo_dbpath or a.mongo_new_db):
+            die("usage: server set-db ID --mongo-dbpath DIR | --mongo-new-db")
+        localservers.set_db(st, a.target, a.mongo_dbpath, a.mongo_new_db)
     elif act == "build":
         src = a.source or a.target
         if not src:
-            die("usage: server build --from PATCH_SOURCE [--name N] [-y]")
-        if not localservers.build_server(st, src, a.name, a.yes):
+            die("usage: server build --from PATCH_SOURCE [--name N] [-v VER] [-y]")
+        game = ver = None
+        from . import library
+        v = a.version or st["last"].get("version")
+        if v:
+            try:
+                game = library.game_dir(st, v)
+                ver = library.version_of(st, game)
+            except SystemExit:
+                if a.version:
+                    raise
+        if not localservers.build_server(st, src, a.name, a.yes, game=game, version=ver):
             sys.exit(1)
     elif act == "list":
         for sid in sorted(st.servers()):
@@ -339,6 +394,8 @@ def cmd_run_server(a):
     from . import localservers
     from .server import serve, stop_server, server_listen, server_status
     sid = _pick_server(st, a.server)
+    if not a.stop:
+        localservers.ensure_db_choice(st, sid)
     spec = localservers.server_spec(st, sid)
     logs = spec["logs"]
     os.makedirs(logs, exist_ok=True)
@@ -371,7 +428,7 @@ def cmd_run(a):
     pid = _pick_patch(st, a.patch)
     version = _pick_version(st, a.version)
     rc = launch(st, version, pid, a.dispatch, a.dry_run, a.wait, start_server=a.start_server,
-                server=a.server)
+                server=a.server, yes=a.yes, hash_ok=a.hash_ok)
     if rc:
         sys.exit(rc)
 
@@ -443,22 +500,45 @@ def build_parser():
     f.add_argument("--limit", type=int, default=50, help="list at most N problems per kind")
     f.set_defaults(func=cmd_verify)
 
-    p = sub.add_parser("pack", help="build a chunked mirror version folder from an install",
-                       usage="%(prog)s SRC_DIR OUT_DIR [-v VER] [--chunk 2G] [--level 9] "
-                             "[--min-free 5G] [--delete-source]\n       %(prog)s --cfg-only OUT_DIR [-v VER]",
-                       description="Turn an installed, unpatched game into OUT_DIR/<set>/"
-                                   "Genshin-<ver>-<set>.cNNN.7z + INDEX + SHA256SUMS + "
-                                   "gameassets.cfg (schema 2, with pkg_version_md5). Packing into "
-                                   "<root>/<X.Y.Z> also (re)writes <root>/gameassets-index.cfg. "
-                                   "Re-run to resume.")
+    h = sub.add_parser("hash", help="content hash of an install (game + per voice-over)",
+                       description="The canonical content hash (see README): sha256 over "
+                                   "'<path>\\t<size>\\t<md5>' of every game file, voice-overs "
+                                   "and videos separate, launcher state/caches/logs/backups "
+                                   "excluded, patched files counted as stock. Reads every file "
+                                   "once (md5 cache in the launcher data dir; nothing is written "
+                                   "into the game). --fast: from pkg_version only (what an "
+                                   "unmodified install has).")
+    h.add_argument("game", help="game dir or installed version")
+    h.add_argument("--fast", action="store_true", help="from pkg_version only (no file is read)")
+    h.add_argument("--json", action="store_true")
+    h.add_argument("--no-cache", action="store_true", help="read every file (no md5 cache)")
+    h.set_defaults(func=cmd_hash)
+
+    p = sub.add_parser("pack", help="pack an install for a mirror (chunked 7z + INDEX + cfg)",
+                       usage="%(prog)s GAME_DIR OUT_ROOT [-v VER] [--level 9] [--chunk 2G] "
+                             "[--languages English,...]\n       %(prog)s --cfg-only OUT_DIR [-v VER]",
+                       description="Pack an installed game (official or modified; patched files "
+                                   "are packed as their stock copies) into OUT_ROOT/<ver>/: "
+                                   "<set>/Genshin-<ver>-<set>.cNNN.7z + INDEX, SHA256SUMS, "
+                                   "gameassets.cfg (schema 3, content hashes), CONTENT.txt, "
+                                   "PACKING.txt; and (re)writes OUT_ROOT/gameassets-index.cfg. "
+                                   "The game is only read. OUT_ROOT must not be inside the game "
+                                   "(or contain it). Re-run the same command to resume. "
+                                   "If OUT's last component is a version (OUT = <root>/<X.Y.Z>) "
+                                   "it is used as the version folder itself (mirror maintenance).")
     p.add_argument("dirs", nargs="+", metavar="DIR")
-    p.add_argument("-v", "--version", help="version label (default: basename of SRC_DIR / OUT_DIR)")
+    p.add_argument("-v", "--version", help="version (default: detected from the game)")
     p.add_argument("--cfg-only", action="store_true", help="only (re)write gameassets.cfg")
     p.add_argument("--chunk", type=parse_size, default=parse_size("2G"))
     p.add_argument("--level", type=parse_level, default=9, help="7z level 0-9 (default 9)")
+    p.add_argument("--languages", help="voice-overs to include (comma list, all, none; "
+                                       "default: all installed)")
     p.add_argument("--min-free", type=parse_size, default=parse_size("5G"))
     p.add_argument("--delete-source", action="store_true",
-                   help="delete each chunk's sources once its archive is verified")
+                   help="MIRROR MAINTENANCE ONLY: delete each chunk's source files once its "
+                        "archive is verified (needs --i-understand-this-deletes-the-game)")
+    p.add_argument("--i-understand-this-deletes-the-game", action="store_true",
+                   help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_pack)
 
     q = sub.add_parser("repack", help="recompress a chunked mirror version folder in place")
@@ -495,7 +575,13 @@ def build_parser():
     ps.add_argument("--host-server", action="store_true",
                     help="install/update: also build the paired server as a local server")
     ps.add_argument("--server", help="link: the local server id to link (empty = unlink)")
-    ps.add_argument("--yes", "-y", action="store_true", help="install: don't ask")
+    ps.add_argument("--yes", "-y", action="store_true",
+                    help="install: don't ask (also: continue past a content-hash warning)")
+    ps.add_argument("--runner", help="install (Linux): use this existing Wine/Proton runner dir")
+    ps.add_argument("--prefix", help="install (Linux): use this existing Wine prefix")
+    ps.add_argument("--fresh-runtime", action="store_true",
+                    help="install (Linux): download the cfg's runner + make a new prefix even if "
+                         "existing ones were found")
     ps.set_defaults(func=cmd_patch_source)
 
     sv = sub.add_parser("server", help="local servers (optional, for hosting): add-existing PATH | "
@@ -503,7 +589,8 @@ def build_parser():
                         description="Local servers are independent of patch sources. add-existing "
                                     "uses a server directory in place (no repo URL); build fetches "
                                     "and builds the server a patch source's patcher.cfg describes.")
-    sv.add_argument("action", choices=["add-existing", "build", "list", "start", "stop", "cmd", "remove"])
+    sv.add_argument("action", choices=["add-existing", "set-db", "build", "list", "start", "stop",
+                                       "cmd", "remove"])
     sv.add_argument("target", nargs="?", help="server dir (add-existing) or server id")
     sv.add_argument("command", nargs="*", help="cmd: the console command")
     sv.add_argument("--from", dest="source", help="build: the patch source whose [server] to build")
@@ -511,6 +598,13 @@ def build_parser():
     sv.add_argument("--jar", help="add-existing: the server jar (if there are several)")
     sv.add_argument("--java", type=int, help="add-existing: Java major version (default: from the jar)")
     sv.add_argument("--link", help="add-existing: link it to this patch source")
+    sv.add_argument("--mongo-dbpath", help="add-existing/set-db: the MongoDB data dir the server "
+                                           "already uses (default: detected next to the server)")
+    sv.add_argument("--mongo-new-db", action="store_true",
+                    help="add-existing/set-db: start a NEW, empty database in the launcher's "
+                         "data dir instead")
+    sv.add_argument("-v", "--version", help="build: the installed game it is for (content-hash "
+                                            "check; default: the last used)")
     sv.add_argument("--wait", type=int, default=300)
     sv.add_argument("--yes", "-y", action="store_true", help="build: don't ask")
     sv.set_defaults(func=cmd_server)
@@ -539,7 +633,7 @@ def build_parser():
 
     dp = sub.add_parser("deps", help="dependencies: list | install [NAME...] (asks before installing)")
     dp.add_argument("action", choices=["list", "install"])
-    dp.add_argument("names", nargs="*", help="python java jdk mongod git 7z gcc openssl curl rsync tk")
+    dp.add_argument("names", nargs="*", help="python java jdk mongod git git-lfs 7z gcc openssl curl rsync tk")
     dp.add_argument("--java", type=int, default=21, help="Java major version wanted (default 21)")
     dp.add_argument("--yes", "-y", action="store_true", help="don't ask (still shows the commands)")
     dp.set_defaults(func=cmd_deps)
@@ -579,6 +673,9 @@ def build_parser():
                     help="never start a local server (connect anyway)")
     g.add_argument("--wait", type=int, default=300)
     g.add_argument("--dry-run", action="store_true", help="everything but the game itself")
+    g.add_argument("--yes", "-y", action="store_true",
+                   help="continue even if the game's content hash is not one the patch expects")
+    g.add_argument("--hash-ok", action="store_true", help=argparse.SUPPRESS)
     g.set_defaults(func=cmd_run, start_server=None)
 
     fw = sub.add_parser("forward", help="run the dispatch forwarder in the foreground")
@@ -598,6 +695,31 @@ def build_parser():
     return ap
 
 
+def run_script(argv):
+    """`--internal runpy [-I|-u|-B|-E|-s]... SCRIPT ARGS...`: run a stdlib-only Python script in
+    this interpreter (the frozen launcher has no `python` next to it). Like `python SCRIPT`:
+    sys.argv = [SCRIPT, ARGS...], the script's dir first on sys.path, __name__ == "__main__"."""
+    import runpy
+    while argv and argv[0] in ("-I", "-u", "-B", "-E", "-s"):
+        argv = argv[1:]
+    if not argv:
+        print("usage: --internal runpy SCRIPT [ARGS...]", file=sys.stderr)
+        return 2
+    script = os.path.abspath(argv[0])
+    sys.argv = [script] + list(argv[1:])
+    sys.path.insert(0, os.path.dirname(script))
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit as e:
+        if e.code is None:
+            return 0
+        if isinstance(e.code, int):
+            return e.code
+        print(e.code, file=sys.stderr)
+        return 1
+    return 0
+
+
 def internal(argv):
     """Hidden child-process entry points (freeze-friendly: the frozen binary re-invokes itself
     instead of `python <script>`)."""
@@ -610,6 +732,8 @@ def internal(argv):
     if name == "forwarder":
         from .forwarder import main
         return main(rest)
+    if name == "runpy":
+        return run_script(rest)
     print(f"unknown internal command {name!r}", file=sys.stderr)
     return 2
 

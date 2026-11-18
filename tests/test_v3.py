@@ -8,6 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(HERE)
 FIX = os.path.join(HERE, "fixtures")
 T = tempfile.mkdtemp(prefix="gipsl-v3-")
+os.environ["GIPSL_RUNTIME_SEARCH_HOME"] = os.path.join(T, "home")   # never the real ~
 os.environ["GIPSL_CONFIG_DIR"] = os.path.join(T, "config")
 os.environ["GIPSL_DATA_DIR"] = os.path.join(T, "data")
 os.environ["GIPSL_NO_GM_SEED"] = "1"
@@ -182,12 +183,13 @@ A2 = A1.replace("schema = 1", "schema = 2").replace("unpatched = true", "unpatch
 c2 = cfg.parse_asset_cfg(A2, "a2")
 check("gameassets schema 2 loads with pkg_version_md5", c2["schema"] == 2 and c2["pkg_version_md5"] == "ab" * 16)
 check("gameassets schema 2 bad md5 refused", dies(cfg.parse_asset_cfg, A2.replace("ab" * 16, "zz"), "x"))
-check("gameassets schema 3 refused with 'update the launcher'",
-      "update the launcher" in err_of(cfg.parse_asset_cfg, A1.replace("schema = 1", "schema = 3"), "x"))
+check("gameassets schema 4 refused with 'update the launcher'",
+      "update the launcher" in err_of(cfg.parse_asset_cfg, A1.replace("schema = 1", "schema = 4"), "x"))
 r = cfg.render_asset_cfg("7.0.0", "global", "chunked-7z", [("game", 1, 10), ("audio-English", 1, 5)],
                          "2026-01-01T00:00:00Z", "cd" * 16)
-check("render writes schema 2 and round-trips", cfg.parse_asset_cfg(r, "r")["pkg_version_md5"] == "cd" * 16
-      and "schema = 2" in r)
+check("render writes schema 3 and round-trips (no content hash given: none written)",
+      cfg.parse_asset_cfg(r, "r")["pkg_version_md5"] == "cd" * 16 and "schema = 3" in r
+      and cfg.parse_asset_cfg(r, "r")["content_hash"] is None)
 IX = cfg.render_root_index([{"version": "7.0.0", "languages": ["English"], "total_size": 15},
                             {"version": "6.9.0", "languages": [], "total_size": 3}])
 ix = cfg.parse_root_index(IX, "ix")
@@ -196,7 +198,9 @@ check("root index round-trip, sorted by version", [e["version"] for e in ix] == 
 check("root index: path must be <version>/ (untrusted)",
       dies(cfg.parse_root_index, IX.replace("path = 7.0.0/", "path = ../evil/"), "x"))
 check("root index: unknown key refused", dies(cfg.parse_root_index, IX.replace("region = global", "region = global\nfoo = 1"), "x"))
-check("root index: schema 2 refused", dies(cfg.parse_root_index, IX.replace("schema = 1", "schema = 2"), "x"))
+check("root index: schema 3 refused", dies(cfg.parse_root_index, IX.replace("schema = 1", "schema = 3"), "x"))
+check("root index without hashes is written as schema 1 (readable by launchers < 3.2)",
+      "schema = 1" in IX and "content_hash" not in IX)
 
 # root index write from subfolders (pack --cfg-only style mirrors)
 ROOT = os.path.join(T, "mroot")
@@ -474,13 +478,10 @@ try:
     from gipsl import steps
     oldpath = os.environ["PATH"]
     os.environ["PATH"] = os.path.join(T, "nopython")
-    check("frozen: `python3` build steps need a system python (clear error, not the binary)",
-          "system Python" in err_of(steps.fill, "python3 x.py", {}, "linux"))
-    os.makedirs(os.path.join(T, "pybin"), exist_ok=True)
-    os.symlink(real_exe, os.path.join(T, "pybin", "python3"))
-    os.environ["PATH"] = os.path.join(T, "pybin")
-    check("frozen: `python3` build steps use the system python3",
-          steps.fill("python3 x.py", {}, "linux").startswith(os.path.join(T, "pybin", "python3")))
+    import shlex as _shl
+    check("3.2 frozen: `python3` build steps run inside the launcher binary (--internal runpy), "
+          "no system python needed (empty PATH)",
+          steps.fill("python3 x.py", {}, "linux") == _shl.quote(sys.executable) + " --internal runpy x.py")
     os.environ["PATH"] = oldpath
     os.environ["APPIMAGE"] = os.path.join(T, "apps", "GI-PS-Launcher.AppImage")
     check("frozen AppImage: children re-run $APPIMAGE (the mount dies with the GUI)",
@@ -1035,6 +1036,7 @@ check("build/: PyInstaller spec present", os.path.isfile(os.path.join(BUILD, "gi
 
 if __name__ == "__main__" and os.environ.get("GIPSL_V3_PART") != "1":
     exec(open(os.path.join(HERE, "test_v3_live.py")).read())
+    exec(open(os.path.join(HERE, "test_v32.py")).read())        # 3.2: content hash, pack, fixes
 shutil.rmtree(T, ignore_errors=True)
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)

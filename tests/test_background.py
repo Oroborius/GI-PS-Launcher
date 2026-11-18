@@ -6,6 +6,7 @@ import http.server, io, json, os, shutil, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 T = tempfile.mkdtemp(prefix="gipsl-bg-")
+os.environ["GIPSL_RUNTIME_SEARCH_HOME"] = os.path.join(T, "home")   # never the real ~
 os.environ["GIPSL_CONFIG_DIR"] = os.path.join(T, "cfg")
 os.environ["GIPSL_DATA_DIR"] = os.path.join(T, "data")
 

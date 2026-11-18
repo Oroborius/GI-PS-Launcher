@@ -4,7 +4,7 @@ chain (what Game.sh does)."""
 import datetime, http.client, os, re, shutil, stat, subprocess, tempfile, time, urllib.error
 from .common import run_hidden, popen_hidden
 
-from .common import (PACKER_ID, system_python, contained, die, download, log, port_up, rmtree,
+from .common import (PACKER_ID, python_cmd, contained, die, download, log, port_up, rmtree,
                      sha256_file, wait_port)
 
 def fetch_verified(url, sha, dldir, what):
@@ -278,7 +278,7 @@ def launch_linux(game, rt, procs, logs, dry_run=False):
                 f"tee /etc/sysctl.d/60-genshin.conf), then run again.")
         os.makedirs(os.path.join(tools, "logs"), exist_ok=True)
         with open(os.path.join(tools, "logs", "secsrv.out"), "ab") as lf:
-            p = popen_hidden([system_python(), "-I", secsrv], stdin=subprocess.DEVNULL,
+            p = popen_hidden(python_cmd() + ["-I", secsrv], stdin=subprocess.DEVNULL,
                                  stdout=lf, stderr=subprocess.STDOUT,
                                  env=dict(os.environ, SEC_PAYLOAD=payload, SECSRV_PORT=str(secport)))
         procs.append(p)
@@ -357,3 +357,114 @@ def ensure_runtime(lx, data_dir, override_runner="", override_prefix=""):
         prefix = os.path.join(data_dir, "prefixes", key)
         setup_prefix(runner, prefix, lx, dl, True)
     return {"runner": runner, "prefix": prefix}
+
+
+# ================================================================= existing runners / prefixes
+ELF_MACHINES = {"x86_64": 0x3E, "amd64": 0x3E, "aarch64": 0xB7, "arm64": 0xB7, "i686": 0x03,
+                "i386": 0x03}
+
+
+def runner_dir(d):
+    """The runner root (holds bin/wine) of a candidate dir: the dir itself, or <dir>/files (the
+    Proton layout); None if neither has an executable wine for this machine."""
+    for r in (d, os.path.join(d, "files")):
+        w = os.path.join(r, "bin", "wine")
+        if os.path.isfile(w) and os.access(w, os.X_OK):
+            return r if _runs_here(w) else None
+    return None
+
+
+def _runs_here(wine):
+    """False for an ELF built for another CPU (e.g. an arm64 Proton on x86_64)."""
+    import platform
+    want = ELF_MACHINES.get(platform.machine().lower())
+    try:
+        with open(wine, "rb") as fh:
+            head = fh.read(20)
+    except OSError:
+        return False
+    if head[:4] != b"\x7fELF" or want is None:
+        return True                              # a script wrapper, or an unknown machine
+    got = int.from_bytes(head[18:20], "little")
+    return got == want or (want == 0x3E and got == 0x03)
+
+
+def is_prefix(d):
+    return os.path.isfile(os.path.join(d, "system.reg"))
+
+
+def search_home():
+    """Home dir searched for other launchers' runners/prefixes (tests point it elsewhere)."""
+    return os.environ.get("GIPSL_RUNTIME_SEARCH_HOME") or os.path.expanduser("~")
+
+
+def find_runtimes(settings=None, skip_pid=None, home=None):
+    """Existing Wine runners and prefixes on this machine, most suitable first:
+    ([(runner_root, where)], [(prefix, where)]). Looks at: other installed patch sources,
+    the Settings overrides, An Anime Game Launcher (~/.local/share/anime-game-launcher: its
+    configured runner + prefix, runners/*, game_prefix, prefix), Lutris wine runners and Steam
+    compatibility tools (Proton). Prefixes that already have system32/steam.exe (the launch
+    chain needs it) and Proton-style runners rank first. Read-only."""
+    home = home or search_home()
+    runners, prefixes, seen_r, seen_p = [], [], set(), set()
+
+    def add_r(d, why, rank):
+        r = runner_dir(d) if d else None
+        if r and os.path.realpath(r) not in seen_r:
+            seen_r.add(os.path.realpath(r))
+            proton = os.path.basename(r) == "files" or "proton" in r.lower()
+            # Proton builds ship the steam.exe the launch chain needs: prefer them over a
+            # plain wine, also over another launcher's selected plain wine
+            runners.append((rank - (1.5 if proton else 0), r, why))
+
+    def add_p(d, why, rank):
+        if d and is_prefix(d) and os.path.realpath(d) not in seen_p:
+            seen_p.add(os.path.realpath(d))
+            steam = os.path.isfile(os.path.join(d, "drive_c", "windows", "system32", "steam.exe"))
+            prefixes.append((rank - (0.5 if steam else 0), d, why))
+
+    if settings is not None:
+        for pid, rec in sorted(settings.patch_sources().items()):
+            lx = rec.get("linux") or {}
+            if pid != skip_pid and lx:
+                add_r(lx.get("runner"), f"patch source {pid}", 0)
+                add_p(lx.get("prefix"), f"patch source {pid}", 0)
+        ov = settings["linux"] or {}
+        add_r(ov.get("runner"), "Settings", 0)
+        add_p(ov.get("prefix"), "Settings", 0)
+    aagl = os.path.join(home, ".local", "share", "anime-game-launcher")
+    try:
+        import json
+        with open(os.path.join(aagl, "config.json"), encoding="utf-8") as fh:
+            w = (json.load(fh).get("game") or {}).get("wine") or {}
+        if w.get("builds") and w.get("selected"):
+            add_r(os.path.join(w["builds"], w["selected"]), "An Anime Game Launcher (selected)", 1)
+        add_p(w.get("prefix"), "An Anime Game Launcher (configured)", 1)
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    for base, why in ((os.path.join(aagl, "runners"), "An Anime Game Launcher"),
+                      (os.path.join(home, ".local", "share", "lutris", "runners", "wine"), "Lutris"),
+                      (os.path.join(home, ".steam", "root", "compatibilitytools.d"), "Steam"),
+                      (os.path.join(home, ".local", "share", "Steam", "compatibilitytools.d"),
+                       "Steam")):
+        try:
+            for n in sorted(os.listdir(base)):
+                add_r(os.path.join(base, n), why, 2)
+        except OSError:
+            pass
+    for n in ("game_prefix", "prefix"):
+        add_p(os.path.join(aagl, n), "An Anime Game Launcher", 1)
+    runners.sort(key=lambda x: x[0])
+    prefixes.sort(key=lambda x: x[0])
+    return [(r, w) for _, r, w in runners], [(p, w) for _, p, w in prefixes]
+
+
+def runtime_needs_download(lx, data_dir):
+    """(runner download needed, new prefix needed) for the default shared runtime of a cfg."""
+    lx = lx or {}
+    if not lx.get("runner_url"):
+        return False, False
+    key = runner_key(lx)
+    runner = contained(os.path.join(data_dir, "runners", key), lx["runner_dir"], "runner_dir")
+    return (not os.access(os.path.join(runner, "bin", "wine"), os.X_OK),
+            not is_prefix(os.path.join(data_dir, "prefixes", key)))

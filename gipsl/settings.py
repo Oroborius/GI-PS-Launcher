@@ -23,6 +23,7 @@ DEFAULTS = {
     "schema": SCHEMA,
     "library": "",               # empty = <data_dir>/library
     "extra_games": [],           # game dirs outside the library [path, ...]
+    "game_info": {},             # realpath -> recorded content hash (verified download / pack)
     "mirrors": [],               # [{"name", "url", "versions": [...cached listing], "ts"}]
     "patch_sources": {},         # id -> patch source record (see profiles.py)
     "servers": {},               # id -> local server record (see localservers.py)

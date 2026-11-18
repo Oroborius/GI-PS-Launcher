@@ -352,6 +352,13 @@ cfgtext = json.dumps({"databaseInfo": {"server": {"connectionUri": f"mongodb://1
 put(os.path.join(SRV, "config.json"), cfgtext)
 srv_before = tree_hash(SRV)
 check("server add-existing: dir without a jar refused", "no .jar" in err_of(LS.add_existing, st, os.path.join(T, "vg")))
+rc, o = cli_run("server", "add-existing", SRV, "--name", "nodb", "--java", "25")
+check("3.2 server add-existing: no database found + nothing on its port -> refused, asks "
+      "(never a silent new empty DB)", rc != 0 and "--mongo-dbpath" in o and "--mongo-new-db" in o
+      and "nodb" not in st.servers())
+MDATA = os.path.join(T, "mongodb-data")                 # <server>/../mongodb-data, like GCLinux/
+put(os.path.join(MDATA, "WiredTiger"), "WiredTiger\nWiredTiger 11.2.0\n")
+put(os.path.join(MDATA, "WiredTiger.wt"), "x")
 rc, o = cli_run("server", "add-existing", SRV, "--name", "mine", "--java", "25")
 st.load()
 lp = "mine"
@@ -360,6 +367,9 @@ check("CLI server add-existing: READY right away without any repo URL; jar + Mon
       rc == 0 and lrec["status"] == "ready" and lrec["problems"] == [] and lrec["dir"] == SRV
       and lrec["artifact"] == "LunaGC-7.0.jar" and lrec["mongo_port"] == MP and lrec["kind"] == "existing"
       and "url" not in lrec and st.get_patch(pid)["server_id"] is None and "ready" in o)
+check("3.2 server add-existing: the server's own MongoDB data dir (<server>/../mongodb-data) is "
+      "detected and stored", lrec["mongo_dbpath"] == MDATA and lrec["mongo_new_db"] is False
+      and "found next to the server" in o)
 check("server add-existing: the same dir twice refused", "already local server" in err_of(LS.add_existing, st, SRV))
 rc, o = cli_run("server", "list")
 check("CLI server list shows it ready + stopped", rc == 0 and "mine\tready\tstopped\texisting" in o)
@@ -383,6 +393,9 @@ time.sleep(1)
 lslog = get(os.path.join(lspec["logs"], "server.log")).decode(errors="replace")
 check("existing server: runs from its own dir, console works",
       rc == 0 and common.port_up(f"127.0.0.1:{HPORT}") and rc2 == 0 and "console: list" in lslog)
+check("3.2 existing server: mongod runs on ITS data dir and config port (no new DB in the "
+      "launcher's data)", f"--dbpath {MDATA} --port {MP}" in lslog
+      and not os.path.exists(os.path.join(lspec["mongo_dir"], "data")))
 cli_run("server", "stop", lp, "--wait", "60")
 check("existing server: config.json (and every other file) untouched",
       get(os.path.join(SRV, "config.json")).decode() == cfgtext

@@ -5,6 +5,10 @@ add      : read patcher.cfg from the repo WITHOUT cloning it (blob-less shallow 
 compat   : installed version listed in client_versions AND (schema 2) every [client:X]
            fingerprint matches the game's file (or its verified stock copy, when that file is a
            patch target). Schema 1 cfgs: version only.
+hashes   : (schema 2, optional) [client:X] content_hash = sha256:... (one or more). When listed,
+           the game's content hash (contenthash.py, cached) is compared on install, launch and
+           server build; no match = a WARNING with Continue/Cancel (GUI) or --yes (CLI) —
+           never a hard block. Nothing listed = no check.
 install  : full clone at the pinned commit, re-validate, check compat, show + confirm the plan
            (commands verbatim), run the per-OS build, verify and copy the client patch files
            into <source>/patch/<os>/, copy tools; Linux: shared runner + prefix, security
@@ -16,8 +20,9 @@ The game dir is never touched here — patch files are swapped in at launch (pat
 import os, re, tempfile, time
 
 from .cfg import check_git_url, check_ref, load_patch_cfg
-from .common import (GAME_ID, PATCH_CFG, STATE_DIR, check_cancel, confirm, contained, die, human,
-                     log, md5_file, rmtree, sha256_file)
+from .common import (GAME_ID, PATCH_CFG, STATE_DIR, ResourceLock, check_cancel, confirm,
+                     contained, ctx, die, human, log, md5_file, remove_or_die, rmtree,
+                     sha256_file)
 from .steps import (fill, git_clone_full, git_fetch, git_peek_file, install_file, need_git,
                     run_steps)
 from . import patchstate
@@ -90,6 +95,55 @@ def compat(cfg, game, version):
     return ok, why
 
 
+def hash_mismatch(settings, name, hashes, game, version):
+    """None when `hashes` is empty or one matches the game's content hash; else the warning
+    text. Computes the hash (full scan, md5 cache in <data>/cache, so only changed files are
+    read again)."""
+    if not hashes:
+        return None
+    from . import contenthash as ch
+    r = ch.compute(settings, game, "checking game files")
+    if r["content_hash"] in hashes:
+        log(f"game content hash {ch.short(r['content_hash'])} matches what {name} expects "
+            f"for {version}")
+        return None
+    diff = r.get("modified_paths") or []
+    return (f"This game's files ({ch.short(r['content_hash'])}, "
+            f"{'modified' if r['modified'] else 'official files'}) don't match what {name} "
+            f"expects for {version} ({', '.join(ch.short(h) for h in hashes)}). It may not "
+            f"work." + (f" Differs from pkg_version: {'; '.join(p.split(None, 1)[-1] + ' (' + p.split()[0] + ')' for p in diff[:5])}"
+                        + (f" and {r['modified_count'] - 5} more" if r.get('modified_count', 0) > 5 else "")
+                        if diff else ""))
+
+
+HASH_LABELS = ("Continue anyway", "Cancel")
+
+
+def confirm_hashes(settings, name, hashes, game, version, yes=False):
+    """Warn (never block on its own) when the game's content hash is not one the patch source
+    lists: GUI Continue/Cancel dialog; CLI prints it and needs --yes (or a y on a terminal)."""
+    w = hash_mismatch(settings, name, hashes, game, version)
+    if not w:
+        return True
+    log("WARNING: " + w)
+    if yes:
+        log("--yes: continuing anyway")
+        return True
+    import textwrap
+    details = (textwrap.fill(f"WARNING: {w}", 100) + f"\n\ngame folder : {game}\nexpected    : "
+               + "\n              ".join(hashes)
+               + "\n\nA different build or modified files can make the patch fail. "
+                 "Continue anyway?")
+    if not confirm("Game files don't match the patch", False, details, HASH_LABELS):
+        die("stopped: the game's files don't match what the patch expects"
+            + ("" if ctx() is not None else " (pass --yes to continue anyway)"))
+    return True
+
+
+def rec_hashes(rec, version):
+    return list((rec.get("content_hashes") or {}).get(version) or [])
+
+
 def check_compat(cfg, game, version):
     ok, why = compat(cfg, game, version)
     for w in why:
@@ -130,6 +184,7 @@ def add_source(settings, url, ref=None, name=None, game=None, version=None):
            "cfg_name": cfg["name"], "cfg_schema": cfg["schema"],
            "client_versions": cfg["client_versions"],
            "fingerprints": {v: [list(x) for x in fps] for v, fps in cfg["clients"].items()},
+           "content_hashes": cfg.get("content_hashes") or {},
            "dispatch_default": cfg["dispatch_default"], "has_server": bool(cfg["server"]),
            "server_cfg": server_cfg_json(cfg["server"]),
            "platforms": sorted(cfg["platforms"]), "patchset": {}, "linux": None,
@@ -218,10 +273,87 @@ def _linked_built_server(settings, pid, rec):
     return d if os.path.isdir(d) else None
 
 
-def install_source(settings, pid, game, version, osname=None, yes=False, update=False):
+RUNTIME_LABELS = ("Use existing", "Download fresh")
+
+
+def choose_runtime(settings, pid, lx, runner=None, prefix=None, fresh=False, yes=False):
+    """(runner, prefix, [plan lines]) for a Linux install. Explicit --runner/--prefix win, then
+    the Settings overrides. Otherwise, when the cfg's runner would have to be downloaded or a
+    new prefix made, existing ones on this machine (other patch sources, An Anime Game
+    Launcher, Lutris, Steam) are offered — "Use existing" is the default (GUI dialog; CLI:
+    used unless --fresh-runtime)."""
+    from .runtime_linux import find_runtimes, runtime_needs_download
+    ov = settings["linux"] or {}
+    runner = runner or ov.get("runner") or ""
+    prefix = prefix or ov.get("prefix") or ""
+    lines = []
+    if runner or prefix:
+        src = "given" if (runner and runner != ov.get("runner")) or \
+            (prefix and prefix != ov.get("prefix")) else "Settings"
+        return runner, prefix, [f"runner/prefix: {runner or '(cfg runner)'} / "
+                                f"{prefix or '(shared prefix)'} ({src})"]
+    dl, newp = runtime_needs_download(lx, settings.data_dir)
+    if fresh or not (dl or newp or not (lx or {}).get("runner_url")):
+        return "", "", lines
+    rs, ps = find_runtimes(settings, skip_pid=pid)
+    if not rs and not ps:
+        return "", "", lines
+    r = rs[0][0] if rs else ""
+    p = ps[0][0] if ps else ""
+    det = ["Existing Wine runtime found on this computer:",
+           f"  runner : {r or '(none found — the cfg runner is downloaded)'}"
+           + (f"   [{rs[0][1]}]" if rs else ""),
+           f"  prefix : {p or '(none found — a new prefix is made)'}"
+           + (f"   [{ps[0][1]}]" if ps else ""), ""]
+    if (lx or {}).get("runner_url"):
+        det.append(f"Download fresh: {lx['runner_url']} + a new prefix in "
+                   f"{os.path.join(settings.data_dir, 'prefixes')}")
+    else:
+        det.append("Download fresh: not possible — this patcher.cfg names no runner")
+    others = [f"  runner {x} [{w}]" for x, w in rs[1:6]] + [f"  prefix {x} [{w}]" for x, w in ps[1:6]]
+    if others:
+        det += ["", "Also found (pick one in Settings -> Linux runner/prefix, or --runner/--prefix):"] + others
+    det += ["", "An existing prefix is used as it is (nothing in it is changed by the install)."]
+    text = "\n".join(det)
+    if yes or ctx() is None:
+        use = True
+        for line in det[:3]:
+            log(line)
+        log("using the existing runtime (pass --fresh-runtime to download the cfg's runner "
+            "instead, or --runner/--prefix to choose)")
+    else:
+        use = confirm("Use existing runner and prefix?", False, text, RUNTIME_LABELS)
+    if not use:
+        return "", "", ["runner/prefix: fresh download (your choice)"]
+    return r, p, ["runner/prefix: existing ones (your choice)"]
+
+
+def install_source(settings, pid, game, version, osname=None, yes=False, update=False,
+                   runner=None, prefix=None, fresh_runtime=False):
     """Clone the patch repo, run the per-OS build, prepare the client patch files (+ Linux
     runner/prefix/tools). Never builds the paired server. update=True fetches the newest
-    commit of the source's ref first."""
+    commit of the source's ref first. runner/prefix: existing ones to use (Linux).
+    One job at a time per patch source (lock). A failed/cancelled first install leaves the
+    source 'failed' (Install again retries; Remove deletes what is left)."""
+    settings.get_patch(pid)
+    with ResourceLock(settings.patch_dir(pid), "update" if update else "install", "patch source"):
+        try:
+            return _install_source(settings, pid, game, version, osname, yes, update, runner,
+                                   prefix, fresh_runtime)
+        except BaseException as e:
+            try:
+                rec = settings.get_patch(pid)
+                if rec.get("status") != "installed":
+                    rec["status"] = "failed"
+                rec["last_error"] = str(e)[-2000:]
+                settings.put_patch(pid, rec)
+            except (SystemExit, Exception):
+                pass
+            raise
+
+
+def _install_source(settings, pid, game, version, osname, yes, update, runner, prefix,
+                    fresh_runtime):
     need_git()
     osname = osname or host_os()
     rec = settings.get_patch(pid)
@@ -239,12 +371,13 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
         die(f"{PATCH_CFG} vanished from the repo at {commit[:12]}")
     cfg = load_patch_cfg(cfgp)
     check_compat(cfg, game, version)
+    confirm_hashes(settings, cfg["name"], cfg["content_hashes"].get(version), game, version, yes)
     plat = cfg["platforms"].get(osname)
     if not plat:
         die(f"{PATCH_CFG} has no [patch:{osname}] section — '{cfg['name']}' does not support {osname}")
     srv = cfg["server"]
     stage = os.path.join(root, "stage")
-    rmtree(stage)
+    remove_or_die(stage, f"{stage} (left by an earlier run)")
     os.makedirs(stage)
     tmp_server = None
     needs_srv = bool(srv) and (cfg["uses_server"] or any("{server}" in c for c in plat["build"])
@@ -262,10 +395,13 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
               "install": root, "tools": tools_dir}
     lx = cfg["linux"] or {}
     runtime_plan = []
-    ov = settings["linux"]
+    ov = {"runner": "", "prefix": ""}
     if osname == "linux":
+        r0, p0, notes = choose_runtime(settings, pid, lx, runner, prefix, fresh_runtime, yes)
+        ov = {"runner": r0, "prefix": p0}
+        runtime_plan += notes
         if ov.get("runner"):
-            runtime_plan.append(f"runner       : {ov['runner']} (from Settings)")
+            runtime_plan.append(f"runner       : {ov['runner']} (existing)")
         elif lx.get("runner_url"):
             runtime_plan.append(f"runner       : {lx['runner_url']}\n               sha256 "
                                 f"{lx['runner_sha256']} (shared by sources using the same runner)")
@@ -279,8 +415,6 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
     from .deps import ensure
     allcmds = plat["build"] + ((lx.get("secfile_fetch") or []) if osname == "linux" else [])
     need = []
-    if any(c.lstrip().startswith(("python ", "python3 ")) for c in allcmds):
-        need.append("python")
     if any(re.match(r'\s*(sh -c .*)?curl\b', c) for c in allcmds):
         need.append("curl")
     if osname == "linux":
@@ -294,14 +428,14 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
     # ---- server sources for `server:` patch files (never built here)
     if srv_plan == "temp":
         log(f"fetching server sources {srv['repo']} @ {srv['ref']} (patch files only, no build)")
-        git_fetch(srv["repo"], srv["ref"], tmp_server)
+        git_fetch(srv["repo"], srv["ref"], tmp_server, "server")
 
     # ---- platform build + verify + prepare
     check_cancel()
     run_steps(plat["build"], repo, values, osname, osname)
     roots = {"repo": repo, "server": server_dir, "stage": stage}
     out = os.path.join(root, "patch", osname + ".new")
-    rmtree(out)
+    remove_or_die(out)
     patchset = []
     for f in plat["files"]:
         src = contained(roots[f["kind"]], f["rel"], f"{f['kind']}:{f['rel']}")
@@ -315,7 +449,7 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
         patchset.append({"dest": f["dest"], "sha256": sha, "size": os.path.getsize(dst)})
         log(f"prepared {f['dest']} ({human(os.path.getsize(dst))}, sha256 {sha[:16]}…)")
     final = os.path.join(root, "patch", osname)
-    rmtree(final)
+    remove_or_die(final, f"the previous patch files {final}")
     os.replace(out, final)
     os.makedirs(tools_dir, exist_ok=True)
     for k, r in plat["tools"]:
@@ -347,8 +481,10 @@ def install_source(settings, pid, game, version, osname=None, yes=False, update=
     rmtree(stage)
     rec = settings.get_patch(pid)              # re-read: may have been linked meanwhile
     rec.update(commit=commit, status="installed", installed=time.time(), cfg_name=cfg["name"],
+               last_error=None,
                cfg_schema=cfg["schema"], client_versions=cfg["client_versions"],
                fingerprints={v: [list(x) for x in fps] for v, fps in cfg["clients"].items()},
+               content_hashes=cfg.get("content_hashes") or {},
                dispatch_default=cfg["dispatch_default"], has_server=bool(srv),
                server_cfg=server_cfg_json(srv), platforms=sorted(cfg["platforms"]), linux=lrec)
     rec.setdefault("patchset", {})[osname] = patchset
@@ -369,8 +505,10 @@ def remove_source(settings, pid, games=()):
             log(f"{g}: was patched by {pid} — restoring stock files")
             patchstate.restore_stock(g)
     root = settings.patch_dir(pid)
-    for d in OWN_DIRS:
-        rmtree(os.path.join(root, d))
+    with ResourceLock(root, "remove", "patch source"):
+        for d in OWN_DIRS + tuple(x + ".gipsl-new" for x in OWN_DIRS):
+            # also after a failed/cancelled install; aborts if something still holds a file
+            remove_or_die(os.path.join(root, d), f"{d} of patch source {pid}")
     try:
         os.rmdir(root)                          # only if nothing else (a server) lives there
     except OSError:

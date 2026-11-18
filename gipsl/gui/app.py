@@ -285,9 +285,15 @@ class App:
             pass
 
     # ---- jobs
-    def start_job(self, name, fn, *args, on_done=None, **kw):
-        """Run fn in a worker; on_done(job) runs on the Tk thread when it finishes."""
-        j = self.c.run_job(name, fn, *args, **kw)
+    def start_job(self, name, fn, *args, on_done=None, locks=(), **kw):
+        """Run fn in a worker; on_done(job) runs on the Tk thread when it finishes. locks:
+        resource keys (one job per patch source / server); busy -> message, returns None."""
+        from ..common import LauncherError
+        try:
+            j = self.c.run_job(name, fn, *args, locks=locks, **kw)
+        except LauncherError as e:
+            self.error("Busy", str(e))
+            return None
         self.jobs.append((j, on_done))
         self.status.set(f"{name} ...")
         self.log.append(f"--- {name}")
@@ -323,10 +329,16 @@ class App:
                     from ..common import fmt_overall
                     self.pbar.configure(value=int(info["pct"] * 10))
                     self.status.set(f"{j.name}: {fmt_overall(info)}")
+                    sink = getattr(j, "overall_sink", None)
                     lib = self.tabs.get("library")
-                    if lib is not None and hasattr(lib, "show_overall"):
+                    if sink is not None:             # e.g. the Pack for mirror dialog
+                        try:
+                            sink(info)
+                        except tk.TclError:
+                            pass
+                    elif lib is not None and hasattr(lib, "show_overall"):
                         lib.show_overall(info)
-                    j.overall_seen = True
+                        j.overall_seen = True
                 elif kind == "confirm":
                     if lines:
                         self.log.append(lines)
@@ -342,6 +354,9 @@ class App:
             if lines:
                 self.log.append(lines)
             if finished:
+                if not j.ok and j.error and "\n" in j.error and j.error != "cancelled":
+                    # e.g. a failed build step: its last output lines
+                    self.error(j.name, "\n".join(j.error.splitlines()[-40:]))
                 lib = self.tabs.get("library")
                 if getattr(j, "overall_seen", False) and lib is not None:
                     lib.overall_done(j)

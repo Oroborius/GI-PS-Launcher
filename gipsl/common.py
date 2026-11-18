@@ -394,10 +394,21 @@ def terminate_tree(p, grace=10):
             import signal
             os.killpg(p.pid, signal.SIGTERM)
         else:
+            kill_tree_windows(p.pid)
             p.terminate()
         p.wait(5)
     except (OSError, subprocess.TimeoutExpired):
         p.kill()
+
+
+def kill_tree_windows(pid):
+    """Windows: kill a process and every child it started (gradle workers, git helpers) —
+    they would otherwise keep files of the build/clone open."""
+    try:
+        run_hidden(["taskkill", "/T", "/F", "/PID", str(pid)], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def stream_run(cmd, label="", on_line=None, **kw):
@@ -596,6 +607,99 @@ def rmtree(path):
             log(f"WARNING: could not remove {p}: {e}")
 
     shutil.rmtree(path, onexc=onexc)
+
+
+FILE_HOLDERS = ("java.exe", "javaw.exe", "git.exe", "git-remote-https.exe", "git-lfs.exe",
+                "gradle.exe", "mongod.exe", "python.exe", "7z.exe")
+
+
+def file_holders():
+    """Best effort (Windows): running processes that typically keep files of a clone/build
+    open — 'java.exe (pid 123)'. Empty elsewhere or when tasklist is unavailable."""
+    if os.name != "nt":
+        return []
+    try:
+        r = run_hidden(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                       timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        f = [x.strip('"') for x in line.split('","')]
+        if len(f) >= 2 and f[0].lower() in FILE_HOLDERS:
+            out.append(f"{f[0]} (pid {f[1]})")
+    return out
+
+
+def remove_or_die(path, what=""):
+    """rmtree (read-only files handled) that ABORTS when anything is left — e.g. a file still
+    open by git/java/gradle (WinError 32) — instead of carrying on over a half-deleted dir."""
+    rmtree(path)
+    if not os.path.lexists(path):
+        return
+    left = []
+    for r, ds, fs in os.walk(path):
+        left += [os.path.join(r, f) for f in fs][:5]
+        if len(left) >= 5:
+            break
+    holders = file_holders()
+    die(f"could not delete {what or path}: files are still in use"
+        + (f" ({', '.join(os.path.relpath(x, path) for x in left[:3])})" if left else "")
+        + (f" — running: {', '.join(holders[:8])}" if holders else "")
+        + ". Close the program that holds them (or wait for the other job to finish), then "
+          "try again.")
+
+
+class ResourceLock:
+    """One job at a time per patch source / local server, across processes (GUI + CLI): a
+    lock dir <home>/.busy-patch or .busy-server holding the owner's pid and what it does. A stale lock (dead pid)
+    is taken over."""
+    def __init__(self, home, what, kind="patch source"):
+        self.d = os.path.join(home, ".busy-" + ("server" if "server" in kind else "patch"))
+        self.what, self.kind = what, kind
+        self.home = home
+
+    def owner(self):
+        try:
+            with open(os.path.join(self.d, "owner"), encoding="utf-8") as fh:
+                pid, _, what = fh.read().partition(" ")
+            return int(pid), what.strip()
+        except (OSError, ValueError):
+            return 0, ""
+
+    def __enter__(self):
+        os.makedirs(self.home, exist_ok=True)
+        for _ in range(3):
+            try:
+                os.mkdir(self.d)
+                with open(os.path.join(self.d, "owner"), "w", encoding="utf-8") as fh:
+                    fh.write(f"{os.getpid()} {self.what}")
+                return self
+            except FileExistsError:
+                pid, what = self.owner()
+                from .server import pid_alive
+                if pid and pid_alive(pid):
+                    die(f"{self.kind} {os.path.basename(self.home)} is busy: "
+                        f"{what or 'another job'} is running (pid {pid}) — wait for it to finish")
+                if not pid:
+                    time.sleep(0.2)              # being created right now
+                    pid, what = self.owner()
+                    if pid:
+                        continue
+                shutil.rmtree(self.d, ignore_errors=True)     # stale
+        die(f"cannot take the lock {self.d}")
+
+    def __exit__(self, *a):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+
+def python_cmd():
+    """argv prefix that runs a (stdlib-only) Python script: from source this interpreter;
+    frozen (Windows .exe, AppImage) the launcher itself via `--internal runpy` — no system
+    Python needed."""
+    if not frozen():
+        return [sys.executable]
+    return internal_cmd("runpy")
 
 
 def check_rel(rel, what):
@@ -1002,9 +1106,9 @@ def system_python():
     From source that is the running interpreter; frozen, it must be on PATH."""
     if not frozen():
         return sys.executable
-    for n in (("py", "python3", "python") if os.name == "nt" else ("python3", "python")):
-        p = shutil.which(n)
-        if p:
-            return p
+    from .deps import real_python
+    p = real_python()
+    if p:
+        return p
     die("this step needs a system Python 3 (the launcher binary does not include one for "
         "external scripts): install python3 and make sure it is on PATH")

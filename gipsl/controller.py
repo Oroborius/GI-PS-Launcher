@@ -156,10 +156,33 @@ class Controller:
     def __init__(self, settings):
         self.st = settings
         self.jobs = []
+        self.locks = {}                      # "patch:<id>" / "server:<id>" -> the Job holding it
+        self._lk = threading.Lock()
 
     # ---- jobs
-    def run_job(self, name, fn, *args, **kw):
-        j = Job(name, fn, *args, **kw).start()
+    def busy_with(self, *keys):
+        """Name of a running job that holds one of these keys (None: free)."""
+        with self._lk:
+            for k in keys:
+                j = self.locks.get(k)
+                if j is not None and j.running:
+                    return j.name
+        return None
+
+    def run_job(self, name, fn, *args, locks=(), **kw):
+        """locks: resource keys ("patch:<id>", "server:<id>") — one job at a time per patch
+        source / local server; a second one is refused with LauncherError("busy ...")."""
+        with self._lk:
+            for k in locks:
+                o = self.locks.get(k)
+                if o is not None and (o.running or not o.done.is_set()):
+                    raise LauncherError(f"busy: '{o.name}' is still running for this "
+                                        f"{'patch source' if k.startswith('patch:') else 'server'}"
+                                        f" — wait for it to finish (or cancel it)")
+            j = Job(name, fn, *args, **kw)
+            for k in locks:
+                self.locks[k] = j
+            j.start()
         self.jobs.append(j)
         self.jobs = [x for x in self.jobs if x.running or x is j or not x.q.empty()]
         return j
@@ -222,9 +245,12 @@ class Controller:
         for m in self.st["mirrors"]:
             for e in sorted(m.get("versions") or [], key=lambda e: common.version_key(e["version"]),
                             reverse=True):
-                out.append({"label": f"{e['version']}  (mirror: {m['name']})",
+                kind = "" if e.get("modified") is None else \
+                    (", modified" if e["modified"] else ", official files")
+                out.append({"label": f"{e['version']}  (mirror {m['name']}{kind})",
                             "version": e["version"], "source": "mirror", "url": e["url"],
-                            "name": m["name"], "languages": e.get("languages") or []})
+                            "name": m["name"], "languages": e.get("languages") or [],
+                            "content_hash": e.get("content_hash"), "modified": e.get("modified")})
         return out
 
     # ---- library
@@ -276,6 +302,7 @@ class Controller:
             common.die(f"version {version!r} is not installed — download it first")
         ok = profiles.install_source(self.st, pid, e["path"], e["version"], update=update)
         if ok and host_server:
+            # the hash warning (if any) was answered by the install already
             return bool(localservers.build_server(self.st, pid))
         return ok
 
@@ -304,15 +331,34 @@ class Controller:
             out.append((sid, rec, run))
         return out
 
-    def server_add_existing(self, path, name=None, jar=None, java=None, link=None):
-        """Existing server directory, used in place — no repo URL."""
+    def server_add_existing(self, path, name=None, jar=None, java=None, link=None,
+                            mongo_dbpath=None, mongo_new_db=False):
+        """Existing server directory, used in place — no repo URL. mongo_dbpath: the MongoDB
+        data dir it already uses (chosen in the dialog); mongo_new_db: an explicit new DB."""
         from . import localservers
         return localservers.add_existing(self.st, path, name or None, jar or None,
-                                         int(java) if java else None, link or None)
+                                         int(java) if java else None, link or None,
+                                         mongo_dbpath=mongo_dbpath or None,
+                                         mongo_new_db=bool(mongo_new_db))
 
-    def server_build(self, source, name=None):
+    def mongo_candidates(self, path):
+        """(MongoDB data dirs found next to a server dir, its config.json port)."""
         from . import localservers
-        return localservers.build_server(self.st, source, name or None)
+        return localservers.find_mongo_dbpaths(path), localservers.mongo_port_of(path)
+
+    def server_set_db(self, sid, mongo_dbpath=None, mongo_new_db=False):
+        from . import localservers
+        return localservers.set_db(self.st, sid, mongo_dbpath or None, bool(mongo_new_db))
+
+    def server_build(self, source, name=None, version=None):
+        """version: the game the server is meant for (content-hash warning), default: the
+        last used installed version (no check when nothing is installed)."""
+        from . import localservers
+        e = self.installed_entry(version or self.st["last"].get("version") or "") or \
+            (self.installed() or [None])[0]
+        return localservers.build_server(self.st, source, name or None,
+                                         game=e["path"] if e else None,
+                                         version=e["version"] if e else None)
 
     def server_remove(self, sid):
         from . import localservers
@@ -353,7 +399,7 @@ class Controller:
             return download_official(entry["version"], list(langs), self.st.library, with_videos)
         from .sources.mirror import download_custom
         return download_custom(entry["url"], entry["version"], ",".join(langs) or "none",
-                               self.st.library)
+                               self.st.library, settings=self.st)
 
     def verify(self, version, quick=False):
         from . import library, profiles
@@ -365,6 +411,62 @@ class Controller:
         if not rep.good:
             common.die(rep.summary())
         return rep
+
+    # ---- content hash / pack for mirror
+    def game_hash(self, path, fast=False):
+        """Content hash of an install (inside a Job: reads every changed file once)."""
+        from . import contenthash as ch
+        r = ch.from_pkg_version(path) if fast else ch.compute(self.st, path)
+        for line in ch.describe(r):
+            log(line)
+        if not fast:
+            ch.record(self.st, path, r, verified=False, source="computed")
+        return r
+
+    def recorded_hash(self, path):
+        from . import contenthash as ch
+        return ch.recorded(self.st, path)
+
+    def packed_hash(self, out):
+        """content_hash read back from a packed version folder's gameassets.cfg."""
+        from .cfg import parse_asset_cfg
+        p = os.path.join(out, common.ASSET_CFG)
+        try:
+            with open(p, encoding="utf-8") as fh:
+                return parse_asset_cfg(fh.read(), p).get("content_hash")
+        except (OSError, LauncherError):
+            return None
+
+    def pack_defaults(self, path):
+        """{out_root, version, languages, total, estimate, free} for the Pack dialog."""
+        from . import pack
+        from .common import free_space
+        from .verify import installed_languages
+        out = pack.default_out_root(path)
+        try:
+            ver = pack.game_version(path)
+        except pack.PackError:
+            ver = ""
+        free, _ = free_space(out)
+        return {"out_root": out, "version": ver, "languages": installed_languages(path),
+                "free": free}
+
+    def pack_estimate(self, path, languages, level):
+        from . import pack
+        return pack.estimate(path, languages, level)
+
+    def pack_game(self, path, out_root, version=None, level=9, chunk=2 << 30, languages=None):
+        """Pack for mirror (inside a Job). Never writes into or deletes the game."""
+        from . import contenthash as ch, pack
+        try:
+            res = pack.pack_for_mirror(path, out_root, version or None, int(level), int(chunk),
+                                       list(languages) if languages is not None else None,
+                                       ch.cache_dir_of(self.st))
+        except (pack.PackError, OSError) as e:
+            common.die(f"{e}\nstopped; Pack again with the same output folder to resume.")
+        ch.record(self.st, path, res["content"], verified=False, source="pack",
+                  packed_to=res["out"])
+        return res
 
     def restore_stock(self, version):
         from . import library, patchstate
@@ -402,7 +504,8 @@ class Controller:
         with open(self.launch_log(), "a") as fh:
             fh.write(f"\n==== launch {time.strftime('%Y-%m-%d %H:%M:%S')} {version} {pid} {d}\n")
         return spawn_detached(["run", "-v", version, "--patch", pid, "--dispatch", d,
-                               "--no-start-server"], self.launch_log(), env=child_env(self.st))
+                               "--no-start-server", "--hash-ok"], self.launch_log(),
+                              env=child_env(self.st))
 
     # ---- local server processes
     def server_logs(self, sid):

@@ -1,4 +1,4 @@
-# GI-PS-Launcher 3.1.1
+# GI-PS-Launcher 3.2.0
 
 Genshin Impact private-server launcher: downloads a clean game (official CDN or a mirror),
 verifies it, patches the client **on launch** from a *patch source*, and connects it to any server
@@ -34,24 +34,44 @@ An existing server is used in place: never cloned, built, rewritten or deleted (
 `config.json` stays exactly as it is). It is **ready** as soon as its jar, `config.json` and
 resources folder are there; otherwise it is listed as *incomplete* with the reasons. The Java
 version it needs is read from the jar; a missing Java/MongoDB is offered for install when the
-server starts. If MongoDB already runs on the port in its `config.json` it is used, else the
-launcher starts its own.
+server starts.
+
+**Its database is its own.** *Add existing server…* looks for the MongoDB data dir the server
+already uses next to it (`<server>/../mongodb-data`, `<server>/mongodb-data`, `<server>/data/db`,
+… — a folder with WiredTiger files) and lets you confirm it or pick another folder
+(CLI: detected automatically when there is exactly one, else `--mongo-dbpath DIR`). The launcher
+then starts `mongod --dbpath <that dir>` on the port from the server's `config.json` (pid file and
+log stay in the launcher's data dir). If MongoDB already runs on that port it is used as it is.
+A new, empty database is only created when you explicitly ask for it (*Start a NEW, empty
+database* / `--mongo-new-db`); when nothing is found the launcher asks instead of creating one.
+Change it later with *Database…* on the Local server tab or `server set-db ID --mongo-dbpath DIR`.
+Servers added with 3.1.x get their data dir detected (and saved) on the next start; the empty
+database 3.1.1 created in `<data>/servers/<id>/mongodb/` is left untouched.
 
 ## GUI tabs
 
 * **Play** — *Game version*, *Patch* (with compatibility against the selected install),
   *Server address* (defaults to the patch source's `dispatch_default`; saved entries), Launch.
   A line under the address says what Launch will do (forwarder / local server state).
-* **Game library** — download (official / mirrors), verify, add existing installs. A running
+* **Game library** — download (official / mirrors), verify, add existing installs, **Pack for
+  mirror…** (below). The *Content* column shows an install's recorded content hash
+  (official files / modified). Mirror versions are labelled e.g. `7.0.0 (mirror Wyrd, official
+  files)` or `(mirror X, modified)` when the mirror publishes content hashes. A running
   download shows its overall progress there and in the status bar: bytes done / total, %,
   smoothed speed, ETA and the current step (`chunk 12/49: downloading`, `extracting`,
   `verifying 1203/2615 files`). A resumed download starts at what is already on disk.
   Before anything is fetched a dialog shows the download size and the free disk space; a disk
   that is too small is refused.
 * **Patches** — add a patch source by repo URL (only `patcher.cfg` is read), *Install patch* /
-  *Update* / *Remove*, *Also host this server locally*, *Build local server*.
+  *Update* / *Remove*, *Also host this server locally*, *Build local server*. On Linux, when the
+  patch source's Wine runner would have to be downloaded (or a new prefix made) and no override
+  is set in Settings, installing looks for existing runners/prefixes (other patch sources, An
+  Anime Game Launcher's runner + `game_prefix`, Lutris, Steam Proton) and asks **Use existing /
+  Download fresh** (existing is the default; Proton-style runners and prefixes that already have
+  `steam.exe` rank first; an existing prefix is used unchanged).
 * **Local server** — the list of local servers (kind, status, running, linked patch, directory);
-  *Add existing server…* (folder + name, no repo URL), *Build from patch source…*, *Remove*;
+  *Add existing server…* (folder + name + its database, no repo URL), *Build from patch
+  source…*, *Database…*, *Remove*;
   *Start* / *Stop*, live log (packet lines filterable) and console for the selected server.
 * **Settings** — paths, Linux runner/prefix overrides (not shown on Windows), TLS for the forwarder, dependencies,
   appearance, **Open log folder** and **Save diagnostics…**.
@@ -65,30 +85,162 @@ download ... [--yes] [--force]              shows size + free space and asks "Co
                                             --yes: don't ask (needed without a terminal);
                                             too little free space is refused unless --force
 library list | add-existing PATH | remove PATH
+hash GAME [--fast] [--json]                 content hash of an install (see below)
+pack GAME_DIR OUT_ROOT [-v VER] [--level 9] [--chunk 2G] [--languages English,...]
+                                            -> OUT_ROOT/<ver>/ + OUT_ROOT/gameassets-index.cfg
 
 patch-source add URL [--ref REF] [--name N] [-v VER]     validate patcher.cfg, no clone
 patch-source list
 patch-source install ID [-v VER] [--host-server] [-y]    prepare client patch files only
+          [--runner DIR] [--prefix DIR] [--fresh-runtime]  (Linux: existing runner/prefix)
 patch-source update ID ...                               newest commit of its ref
 patch-source link ID --server SID                        (empty --server = unlink)
 patch-source remove ID                                   games it patched back to stock
 
 server add-existing PATH [--name N] [--jar X.jar] [--java N] [--link PATCH_SOURCE]
-server build --from PATCH_SOURCE [--name N] [-y]
+                         [--mongo-dbpath DIR | --mongo-new-db]
+server set-db ID --mongo-dbpath DIR | --mongo-new-db
+server build --from PATCH_SOURCE [--name N] [-v VER] [-y]
 server list | start ID | stop ID | cmd ID COMMAND... | remove ID
 
-run -v VER --patch ID [--dispatch URL] [--server SID] [--start-server | --no-start-server] [--dry-run]
+run -v VER --patch ID [--dispatch URL] [--server SID] [--start-server | --no-start-server] [--dry-run] [-y]
 patch VER --patch ID | --restore             apply now / put stock files back
 run-server --server ID [--detach|--stop]     a local server in the foreground (what `server start` runs)
 forward --listen 127.0.0.1:8088 --target URL
 diagnostics [OUT.zip]                        zip for bug reports (see below)
 deps list | install [NAME...]
-pack / repack / index / mirror ...           mirror tooling
+repack / index / mirror ...                 mirror tooling
 ```
 
 `run` without `--start-server`/`--no-start-server` asks on a terminal and never starts a server
 when there is no terminal. The v3.0 commands still work as deprecated aliases: `profile
 add|add-local|list|install|update|remove`, `run -p ID`, `server-cmd -p ID`.
+
+## Content hash
+
+One canonical fingerprint of an install's game files, used by mirrors, the downloader and patch
+sources:
+
+    content_hash = "sha256:" + sha256( sorted lines "<path>\t<size>\t<md5>\n" )
+
+over every **game** file (`<path>` relative to the game folder with `/`, `<md5>` lower-case).
+Voice-overs (`AudioAssets/<Language>/` + `Audio_<Language>_pkg_version`) each get their own
+`audio_hash:<Language>`, cutscene videos (`StreamingAssets/VideoAssets/`) are left out of the
+game hash, so an install with or without them hashes the same. Never counted (and never packed):
+
+| excluded | why |
+|---|---|
+| `config.ini`, `.GenshinManager.json`, `lunagc-launch.cfg` (top level) | launcher records |
+| `.gipsl/` | this launcher's state and stock backups |
+| `GenshinImpact_Data/Persistent/` | written by the game at runtime |
+| `GenshinImpact_Data/webCaches/`, `GenshinImpact_Data/SDKCaches/` | browser/SDK caches (account data) |
+| `*.log`, `*.dmp`, `*.mdmp` | logs, crash dumps (`upload_err.log`, …) |
+| `*.dxvk-cache`, `vkd3d-proton.cache*` | shader caches written into the game dir |
+| `*.tmp`, `*.part`, `*.gipsl-tmp` | half-written files |
+| `*.orig`, `*.bak`, `*.old`, `*.backup` (also `.orig.<x>`, `-orig`, `_bak`) | backups made by patch scripts |
+
+The rules are anchored to exact top-level names, exact directories and file-name suffixes; no
+file listed in 7.0.0's `pkg_version` matches them (tested against the real list).
+
+* **Patched = stock.** A file a patch source replaced is counted as its verified stock copy
+  (`.gipsl/stock/…`, or the legacy `<file>.orig` of genshin-patcher 2.x / the old scripts when it
+  matches `pkg_version`); files a patch *added* are not counted. A patched official install has
+  the same hash as the unpatched one.
+* **Fast path.** For an unmodified official install the hash follows from `pkg_version` alone
+  (`hash --fast`); a full scan gives the same value. `modified` = some file differs from
+  `pkg_version`, is missing, or is extra; the differing paths are listed.
+* **Cache.** The full scan keeps an md5 cache (size + mtime) in `<data>/cache/contenthash/`, so
+  later checks only read changed files. Nothing is ever written into the game folder.
+
+`gi-ps-launcher hash GAME` prints the hash and the line for a `patcher.cfg`.
+
+## Packing an install for a mirror
+
+*Game library → select an install → Pack for mirror…* (or `pack GAME_DIR OUT_ROOT`): prepares
+an install — unmodified or modified, patched or not — in the format the downloader reads (the
+same layout as the 7.0.0 mirror made from the official download):
+
+    OUT_ROOT/gameassets-index.cfg            lists every version folder (+ content_hash, modified)
+    OUT_ROOT/<ver>/game/Genshin-<ver>-game.cNNN.7z + INDEX
+    OUT_ROOT/<ver>/audio-<Language>/…        one set per included voice-over
+    OUT_ROOT/<ver>/gameassets.cfg            schema 3 (sizes, pkg_version_md5, content hashes)
+    OUT_ROOT/<ver>/SHA256SUMS, CONTENT.txt (hashes, differing paths), PACKING.txt (how to host)
+
+* The output goes to a **separate folder** (default: `packed/` next to the game folder); a
+  folder inside the game, or one that contains it, is refused.
+* The game is **only read**: nothing in it is changed or deleted (it may be your official
+  install). Patched files are packed as their verified stock copies; launcher state, caches,
+  logs and backups are never packed (same rules as the hash).
+* The dialog shows the content hash before (computed/recorded) and after (read back from the
+  written `gameassets.cfg`), the size estimate and free space, and the overall progress (bytes,
+  %, speed, ETA). Cancel stops cleanly; *Pack*/*Resume* with the same output folder continues
+  where it stopped. The resume data (`.plan`, which holds local paths) is removed when done.
+* To publish: upload `OUT_ROOT` as-is to any static HTTPS host and add its URL as a mirror.
+* Mirror maintenance only (CLI): `pack SRC <root>/<X.Y.Z> --delete-source
+  --i-understand-this-deletes-the-game` deletes each chunk's sources once it is verified; it
+  refuses patched sources. Never offered in the GUI.
+
+**Downloads from a schema-3 mirror** are checked against `content_hash` (and the downloaded
+voice-overs' `audio_hash`) after extraction: an official-files mirror by `pkg_version` md5 +
+"no extra files" + the fast path, a modified mirror by a full scan. A mismatch is an error (the
+download is corrupt); a match is recorded for that install (Game library *Content* column).
+
+**Compatibility:** mirrors written by 3.2 use `gameassets.cfg` schema 3, which launchers before
+3.2 refuse ("update the launcher"); the root index stays schema 1 unless a version has a hash.
+
+## Patch sources and the content hash
+
+`patcher.cfg` schema 2 `[client:X.Y.Z]` may list one or more expected hashes:
+
+    [client:7.0.0]
+    fingerprint = GenshinImpact_Data/Managed/Metadata/global-metadata.dat:md5:…   ; optional now
+    content_hash = sha256:…, sha256:…
+
+When hashes are listed, installing the patch, Launch/`run` and building its server compare the
+selected game's content hash (cached). No match = a **warning, not a block**: "This game's files
+(sha256:abcd…, modified) don't match what <patch> expects for 7.0.0 (sha256:…). It may not work."
+— *Continue anyway / Cancel* in the GUI, printed + `--yes` needed in the CLI. No hash listed = no
+check. The version and fingerprint checks are unchanged. (A `content_hash` key in `[client:X]`
+is rejected as unknown by launchers before 3.2.)
+
+## Jobs, locks and partial states
+
+* **One job at a time per patch source and per local server.** Install/Update/Remove of a patch
+  source, building or removing a server, starting it or changing its database each hold a lock
+  (in the GUI and on disk: `<home>/.busy-patch` / `.busy-server` with the owner's pid, so a CLI
+  run and the GUI can't collide either). A second action on the same source/server is refused
+  with "busy: '<job>' is still running"; the Patches list shows *busy: …*. A lock left by a
+  process that died is taken over.
+* **Build local server** and **Also host this server locally** are only enabled once the patch
+  source is installed (its repo cloned); the CLI refuses `server build --from` before that.
+* A failed or cancelled first install leaves the source **failed** (with the error); *Install*
+  retries, *Remove* deletes whatever is left. A failed server build is listed as
+  **build failed** with the reason; *Build* retries, *Remove* deletes the checkout.
+* Every deletion the launcher does is checked: if files are still in use (Windows: an antivirus,
+  a running `git.exe`/`java.exe`, …) the job **stops** with "files are still in use — running:
+  git.exe (pid …)" instead of carrying on over a half-deleted folder. Close the program (or
+  wait for the other job) and try again.
+* git fetches go into a fresh `<dir>.gipsl-new` that is renamed into place when complete, so an
+  interrupted fetch never leaves a broken checkout; our clones use `core.autocrlf=false` (patch
+  files keep their line endings). Large fetches report their progress.
+* **Git LFS:** repos whose `.gitattributes` use `filter=lfs` (e.g. server resources with TextMap
+  JSON) get `git lfs install --local` + `git lfs pull`; afterwards no LFS pointer file may be
+  left, else the job fails with the file names. `git-lfs` is a dependency (offered for install;
+  Git for Windows includes it).
+
+## Build steps (patcher.cfg)
+
+* `{python}` runs a stdlib-only script with the launcher's own Python: from source the running
+  interpreter, in the Windows .exe / AppImage the launcher itself (`--internal runpy SCRIPT
+  ARGS`). A step that starts with `python3` / `python` / `py` is treated as `{python}` (older
+  cfgs), so no system Python is needed. (The Microsoft Store `python3.exe` alias is never
+  taken for a Python.) The Linux security-file stand-in runs the same way.
+* gradle never keeps a daemon: `--no-daemon` is added to `gradlew`/`gradle` steps and
+  `GRADLE_OPTS=-Dorg.gradle.daemon=false` is set; after a failed or cancelled step
+  `gradlew --stop` runs and the step's process tree is killed (Windows: `taskkill /T /F`).
+  On Windows `./gradlew` runs `gradlew.bat` through cmd.
+* Every step's output goes to the job log and `launcher.log`; a failed step's error (and the
+  GUI error dialog) shows its last 30 lines.
 
 ## Reporting a problem: send us the diagnostics zip
 
@@ -103,6 +255,11 @@ credentials are removed), the dependency report, system info and the cached vers
 us that zip with your bug report. The environment is never included.
 
 ## Windows notes
+
+Build steps never need a system Python (see *Build steps*); `./gradlew` runs `gradlew.bat`
+without a daemon; a cancelled job kills its whole process tree (`taskkill /T /F`); a folder
+that can't be deleted because a program still holds a file stops the job and names the
+program (`tasklist`). MongoDB missing when a server starts: a portable MongoDB is offered first.
 
 Every helper process (downloader, git, Java, MongoDB, 7-Zip, the forwarder, the background
 server) starts without a console window; their output goes to the job log / launcher.log. Only
@@ -139,7 +296,10 @@ python3 -I tests/test_gui_smoke.py
 python3 -I tests/test_background.py
 ```
 
-They use temp dirs, free high ports and local fakes only (no network, never 8088/27017/443).
+`test_v3.py` also runs `tests/test_v32.py` (content hash, pack for mirror, schema 3, download
+hash check, patch warnings, existing runner/prefix and database detection). They use temp dirs,
+free high ports and local fakes only (no network, never 8088/27017/27018/443, never the real
+home's runners/prefixes: `GIPSL_RUNTIME_SEARCH_HOME`).
 Official downloads are tested against a fake sophon CDN on 127.0.0.1
 (`tests/fixtures/fakes/fake_sophon.py`). Testing hook: `GIPSL_SOPHON_API=http://127.0.0.1:PORT`
 points GenshinManager's getBuild API at such a fake (it is never needed for normal use).

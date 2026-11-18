@@ -77,19 +77,22 @@ class LibraryTab:
         f.rowconfigure(2, weight=1)
         ins.columnconfigure(0, weight=1)
         ins.rowconfigure(0, weight=1)
-        tf, self.tree = scrolled_tree(ins, ("version", "voice", "source", "path"),
-                                      (80, 150, 80, 300), height=5, selectmode="browse")
+        tf, self.tree = scrolled_tree(ins, ("version", "voice", "source", "content", "path"),
+                                      (80, 150, 80, 230, 300), height=5, selectmode="browse")
         tf.grid(row=0, column=0, sticky="nsew")
         b = ttk.Frame(ins)
         b.grid(row=0, column=1, sticky="n", padx=(6, 0))
         ttk.Button(b, text="Verify files", command=lambda: self.verify(False)).pack(fill="x")
         ttk.Button(b, text="Quick verify (sizes)", command=lambda: self.verify(True)).pack(fill="x", pady=4)
         ttk.Button(b, text="Restore stock files", command=self.restore).pack(fill="x")
+        ttk.Button(b, text="Pack for mirror...", command=self.pack).pack(fill="x", pady=(12, 0))
         ttk.Button(b, text="Add existing...", command=self.add_existing).pack(fill="x", pady=(12, 4))
         ttk.Button(b, text="Forget (keep files)", command=self.forget).pack(fill="x")
         self._entries = []
         self._paths = {}
+        self._versions = {}
         self._auto = False
+        self.pack_dialog = None
 
     def refresh(self):
         self._entries = self.c.version_entries()
@@ -111,13 +114,29 @@ class LibraryTab:
         for m in self.c.st["mirrors"]:
             n = len(m.get("versions") or [])
             self.mirrors.insert("end", f"{m['name']}  —  {m['url']}  ({n} version(s))")
+        keep = None                            # keep the selected install across refreshes
+        try:
+            sel = self.tree.selection()
+            keep = self._paths.get(sel[0]) if sel else None
+        except (tk.TclError, TypeError, IndexError):
+            pass
         for i in self.tree.get_children():
             self.tree.delete(i)
         self._paths = {}
+        self._versions = {}
         for e in self.c.installed():
+            h = e.get("content_hash")
+            content = "" if not h else (h[7:19] + "… " + ("(modified)" if e.get("modified")
+                                                            else "(official files)"))
             iid = self.tree.insert("", "end", values=(e["version"], ", ".join(e["languages"]) or "none",
-                                                      e["source"], e["path"]))
+                                                      e["source"], content, e["path"]))
             self._paths[iid] = e["path"]
+            self._versions[iid] = e["version"]
+            if keep and e["path"] == keep:
+                try:
+                    self.tree.selection_set(iid)
+                except (tk.TclError, TypeError):
+                    pass
 
     def _entry(self):
         for e in self._entries:
@@ -172,6 +191,15 @@ class LibraryTab:
             self.app.error("Installed", "Select an installed version first.")
             return None
         return self._paths.get(sel[0])
+
+    def pack(self):
+        g = self._selected_game()
+        if not g:
+            return
+        sel = self.tree.selection()
+        ver = self._versions.get(sel[0], "") if sel else ""
+        from .dialog_pack import PackDialog
+        self.pack_dialog = PackDialog(self.app, g, ver if ver != "?" else "")
 
     def verify(self, quick):
         g = self._selected_game()

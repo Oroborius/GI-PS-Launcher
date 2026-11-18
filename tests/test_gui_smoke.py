@@ -6,6 +6,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 T = tempfile.mkdtemp(prefix="gipsl-gui-")
+os.environ["GIPSL_RUNTIME_SEARCH_HOME"] = os.path.join(T, "home")   # never the real ~
 os.environ["GIPSL_CONFIG_DIR"] = os.path.join(T, "cfg")
 os.environ["GIPSL_DATA_DIR"] = os.path.join(T, "data")
 os.environ["GIPSL_NO_GM_SEED"] = "1"
@@ -128,7 +129,7 @@ st.set_mirror_versions("http://127.0.0.1:9/m/", [
 ents = c.version_entries()
 labels = [e["label"] for e in ents]
 check("version entries labelled by source, official newest first",
-      labels == ["7.1.0  (official)", "7.0.0  (official)", "6.9.0  (official)", "7.0.0  (mirror: home)"])
+      labels == ["7.1.0  (official)", "7.0.0  (official)", "6.9.0  (official)", "7.0.0  (mirror home)"])
 check("mirror entry carries its version-folder URL + languages",
       ents[-1]["url"] == "http://127.0.0.1:9/m/7.0.0/" and ents[-1]["languages"] == ["English"])
 check("cached official list read without network", c.cached_official_versions()[0] == ["6.9.0", "7.0.0", "7.1.0"])
@@ -203,7 +204,10 @@ sdir = os.path.join(T, "my server")
 os.makedirs(os.path.join(sdir, "resources"))
 open(os.path.join(sdir, "LunaGC-7.0.jar"), "wb").close()
 with open(os.path.join(sdir, "config.json"), "w") as fh:
-    json.dump({"server": {"http": {"bindPort": 18999}}}, fh)
+    json.dump({"server": {"http": {"bindPort": 18999}},
+               "databaseInfo": {"server": {"connectionUri": f"mongodb://127.0.0.1:{common.free_port()}"}}}, fh)
+os.makedirs(os.path.join(T, "mongodb-data"))
+open(os.path.join(T, "mongodb-data", "WiredTiger"), "w").close()
 lp = c.server_add_existing(sdir, "Mine", java="21")
 rec = st.get_server(lp)
 check("server_add_existing: no repo, used in place, ready immediately",
@@ -406,11 +410,18 @@ if built:
     asked = []
     fd.askdirectory = lambda *a_, **k_: sdir
     sd.askstring = lambda *a_, **k_: asked.append(a_) or "Again"
-    with mock.patch.object(a, "start_job", lambda name, fn, *ar, **kw: started.append((name, fn, ar))):
+    from gipsl.gui import tab_localserver as _tl
+    picked = []
+    with mock.patch.object(a, "start_job", lambda name, fn, *ar, **kw: started.append((name, fn, ar))), \
+         mock.patch.object(_tl, "choice_dialog", lambda root, t, p, opts: picked.append(opts) or opts[0]):
         loc.add_existing()
-    check("Local server: Add existing server... asks folder + name only (no repo URL)",
+    check("Local server: Add existing server... asks folder + name (no repo URL) + its database",
           len(asked) == 1 and "repo" not in str(asked).lower()
           and started[-1][1].__name__ == "server_add_existing" and started[-1][2][0] == sdir)
+    check("3.2 Add existing: the detected <server>/../mongodb-data is offered first and passed on; "
+          "a new empty DB is only an explicit option",
+          picked and picked[-1][0] == os.path.join(T, "mongodb-data") and _tl.NEW_DB in picked[-1]
+          and started[-1][2][-2:] == (os.path.join(T, "mongodb-data"), False))
     fd.askdirectory = lambda *a_, **k_: ""
     sd.askstring = lambda *a_, **k_: None
     loc.hide.set(True)
@@ -478,6 +489,144 @@ if built:
         sett.save_diagnostics()
     check("Settings: Save diagnostics... runs the diagnostics job to the chosen file",
           sj.call_args[0][1].__name__ == "diagnostics" and sj.call_args[0][2].endswith("diag.zip"))
+    # ================================================================= 3.2 GUI
+    import hashlib as _hl
+    from gipsl import contenthash as _ch, profiles as _pr
+
+    def _pump_until(job, secs=60):
+        end = time.time() + secs
+        while job.running and time.time() < end:
+            a.pump()
+            time.sleep(0.02)
+        a.pump()
+
+    PG = os.path.join(T, "packlib", "7.0.0")             # a small real install with pkg_version
+    _files = {"GenshinImpact.exe": b"exe" * 300, "GenshinImpact_Data/data.unity3d": os.urandom(3000),
+              "GenshinImpact_Data/Plugins/Astrolabe.dll": b"STOCK" * 200,
+              "GenshinImpact_Data/StreamingAssets/AudioAssets/English(US)/1.pck": b"en" * 500}
+    for _r, _b in _files.items():
+        os.makedirs(os.path.dirname(os.path.join(PG, _r)), exist_ok=True)
+        open(os.path.join(PG, _r), "wb").write(_b)
+    _pv = lambda rs: "".join(json.dumps({"remoteName": r, "md5": _hl.md5(_files[r]).hexdigest(),
+                                         "fileSize": len(_files[r])}) + "\n" for r in rs)
+    open(os.path.join(PG, "pkg_version"), "w").write(_pv([r for r in _files if "AudioAssets" not in r]))
+    open(os.path.join(PG, "Audio_English(US)_pkg_version"), "w").write(_pv([r for r in _files if "AudioAssets" in r]))
+    open(os.path.join(PG, "config.ini"), "w").write("[general]\ngame_version=7.0.0\n")
+    c.add_extra_game(PG, "7.0.0")
+    lib.refresh()
+    _iid = [k for k, v in lib._paths.items() if v == PG][0]
+    lib.tree.selection.return_value = (_iid,)
+    lib.pack()
+    dlg = lib.pack_dialog
+    check("3.2 Game library: 'Pack for mirror...' opens the dialog for the selected install, output "
+          "defaults to the sibling packed/ folder, version detected, installed voice-overs offered",
+          dlg is not None and dlg.game == PG and dlg.out.get() == os.path.join(T, "packlib", "packed")
+          and dlg.version.get() == "7.0.0" and list(dlg.langs) == ["English"]
+          and "not computed" in dlg.h_before.get() and "archives about" in dlg.space.get())
+    mb.showerror.reset_mock()
+    dlg.out.set(os.path.join(PG, "out"))
+    with mock.patch.object(a, "start_job") as _sj:
+        dlg.start()
+    check("3.2 Pack dialog: an output folder inside the game is refused before anything starts",
+          mb.showerror.called and "outside the game" in str(mb.showerror.call_args) and not _sj.called)
+    dlg.out.set(os.path.join(T, "packed-out"))
+    dlg.compute()
+    _pump_until(dlg.job)
+    h_pg = _ch.compute_full(PG)["content_hash"]
+    check("3.2 Pack dialog: Compute shows the game's content hash (before)",
+          dlg.h_before.get() == h_pg and "official files" in dlg.h_note.get())
+    dlg.level.set("1")
+    dlg.chunk.set("2K")
+    dlg.start()
+    jp = dlg.job
+    check("3.2 Pack dialog: Pack runs the pack job (output folder, version, level, chunk, voice-overs) "
+          "with progress routed to the dialog", jp.args[1:] == (os.path.join(T, "packed-out"), "7.0.0", 1,
+                                                                  2048, ["English"])
+          and jp.overall_sink == dlg.show_overall)
+    _pump_until(jp)
+    check("3.2 Pack dialog: finished — overall bytes/% shown, hash after (read back from gameassets.cfg) "
+          "== before", jp.ok and dlg.prog.get().startswith("finished") and dlg.h_after.get() == h_pg
+          and dlg.h_before.get() == h_pg and "same hash" in dlg.h_note.get()
+          and os.path.isfile(os.path.join(T, "packed-out", "7.0.0", "PACKING.txt")))
+    check("3.2 Pack dialog: the game folder got nothing new (no .gipsl, no plan, no cache)",
+          sorted(os.listdir(PG)) == sorted(["GenshinImpact.exe", "GenshinImpact_Data", "pkg_version",
+                                            "Audio_English(US)_pkg_version", "config.ini"]))
+    lib.refresh()
+    _vals = [cl[1]["values"] for cl in lib.tree.insert.call_args_list if cl[1]["values"][-1] == PG]
+    check("3.2 Game library list shows the recorded content hash (official files)",
+          _vals and h_pg[7:19] in _vals[-1][3] and "official files" in _vals[-1][3])
+    fake = types.SimpleNamespace(ok=False, result=None, error="cancelled", running=False)
+    dlg.done(fake)
+    check("3.2 Pack dialog: a cancelled pack says Pack again resumes", "resumes" in dlg.phase.get()
+          and dlg.prog.get() == "stopped")
+    # patch-side warning through the GUI job: Continue / Cancel dialog
+    for _ans in (False, True):
+        _seen = []
+        with mock.patch.object(gapp, "confirm_dialog", lambda root, t, d, *lb: _seen.append((t, d, lb)) or _ans):
+            jw = a.start_job("hash check", _pr.confirm_hashes, st, "ProLinux", ["sha256:" + "0" * 64], PG, "7.0.0")
+            _pump_until(jw)
+        check(f"3.2 patch warning in the GUI: dialog 'Game files don't match the patch' with Continue "
+              f"anyway / Cancel; answer {_ans}", _seen and _seen[0][0] == "Game files don't match the patch"
+              and _seen[0][2] == (("Continue anyway", "Cancel"),) and "It may not work" in _seen[0][1]
+              and jw.ok is _ans)
+    # one job per patch source; Build/Also host only once installed; busy shown
+    st.put_patch("p3", dict(st.get_patch("p1"), id="p3", status="added"))
+    srv.refresh()
+    srv.tree.selection.return_value = ("p3",)
+    srv.build_btn.configure.reset_mock()
+    srv.update_buttons()
+    check("3.2 Patches: 'Build local server' + 'Also host' disabled until the source is installed",
+          srv.build_btn.configure.call_args[1]["state"] == "disabled"
+          and srv.host_cb.configure.call_args[1]["state"] == "disabled"
+          and "Install the patch first" in srv.busy_text.get())
+    mb.showerror.reset_mock()
+    with mock.patch.object(a, "start_job") as _sj:
+        srv.build_server()
+    check("3.2 Patches: Build local server on a not-installed source -> explained, no job",
+          mb.showerror.called and not _sj.called)
+    srv.tree.selection.return_value = ("p1",)
+    srv.update_buttons()
+    check("3.2 Patches: enabled for an installed source with a server",
+          srv.build_btn.configure.call_args[1]["state"] == "normal")
+    _gate = threading.Event()
+    jb = a.start_job("install p1", lambda: _gate.wait(10), locks=("patch:p1",))
+    mb.showerror.reset_mock()
+    with mock.patch.object(a.c, "server_build") as _sb:
+        srv.build_server()
+        _pump_until(types.SimpleNamespace(running=False))
+    check("3.2 Patches: while 'install p1' runs, Build on p1 is refused as busy (no second job)",
+          mb.showerror.called and "busy" in str(mb.showerror.call_args) and not _sb.called
+          and srv.build_btn.configure.call_args[1]["state"] == "disabled"
+          and "busy: install p1" in srv.busy_text.get())
+    srv.tree.insert.reset_mock()
+    srv.refresh()
+    check("3.2 Patches list shows 'busy: <job>' as the status", any(
+        cl[1]["values"][2] == "busy: install p1" for cl in srv.tree.insert.call_args_list))
+    _gate.set()
+    _pump_until(jb)
+    srv.update_buttons()
+    check("3.2 Patches: free again after the job", srv.build_btn.configure.call_args[1]["state"] == "normal")
+    st.del_patch("p3")
+    srv.tree.selection.return_value = ()
+    # a failed job with a multi-line error (build step tail) -> error dialog with the tail
+    mb.showerror.reset_mock()
+    jf = a.start_job("build server from p1", lambda: die("server step failed (exit 5): x\n--- last 2 lines ---\nline a\nline b"))
+    _pump_until(jf)
+    check("3.2 a failed build job shows its last output lines in an error dialog",
+          mb.showerror.called and "line b" in str(mb.showerror.call_args))
+    # Local server: Database... (existing server) -> explicit new DB only after a second question
+    loc.refresh()
+    loc.tree.selection.return_value = (lp,)
+    _st = []
+    with mock.patch.object(a, "start_job", lambda name, fn, *ar, **kw: _st.append((fn, ar))), \
+         mock.patch.object(_tl, "choice_dialog", lambda root, t, p, opts: _tl.NEW_DB):
+        answers["yes"] = False
+        loc.database()
+        answers["yes"] = True
+        loc.database()
+    check("3.2 Local server: Database... -> 'new empty database' needs a confirmation, then set-db",
+          len(_st) == 1 and _st[0][0].__name__ == "server_set_db" and _st[0][1] == (lp, None, True))
+    loc.tree.selection.return_value = ()
     a.cancel_jobs()
     answers["yes"] = True
     root.state.return_value = "normal"

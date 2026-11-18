@@ -28,7 +28,8 @@ class LocalServerTab:
         bb.grid(row=0, column=1, sticky="n", padx=(6, 0))
         ttk.Button(bb, text="Add existing server...", command=self.add_existing).pack(fill="x")
         ttk.Button(bb, text="Build from patch source...", command=self.build).pack(fill="x", pady=4)
-        ttk.Button(bb, text="Remove", command=self.remove).pack(fill="x")
+        ttk.Button(bb, text="Database...", command=self.database).pack(fill="x")
+        ttk.Button(bb, text="Remove", command=self.remove).pack(fill="x", pady=(4, 0))
         WrapLabel(top, text="Optional: only needed to host a server on this computer. Existing "
                             "servers are used in place (no repo needed). Launching against "
                             "127.0.0.1:8088 offers to start the linked server.",
@@ -139,6 +140,23 @@ class LocalServerTab:
     def add_existing(self):
         add_existing_server(self.app)
 
+    def database(self):
+        sid = self.selected()
+        if not sid:
+            self.app.error("Database", "Select a local server first.")
+            return
+        rec = self._rows.get(sid, ({}, False))[0] or self.c.servers().get(sid) or {}
+        if rec.get("kind") != "existing":
+            self.app.error("Database", "A server built by the launcher keeps its database in "
+                                       "the launcher's data folder.")
+            return
+        got = choose_database(self.app, rec.get("dir") or "", current=rec.get("mongo_dbpath"))
+        if got is None:
+            return
+        dbpath, new = got
+        self.app.start_job("database of " + sid, self.c.server_set_db, sid, dbpath, new,
+                           locks=(f"server:{sid}",))
+
     def build(self):
         srcs = self.c.patch_sources()
         opts = [f"{r.get('name') or pid} [{pid}]" for pid, r in sorted(srcs.items())
@@ -153,7 +171,12 @@ class LocalServerTab:
         if not pick:
             return
         pid = pick.rsplit("[", 1)[1].rstrip("]")
-        self.app.start_job("build server from " + pid, self.c.server_build, pid)
+        if self.c.patch_sources().get(pid, {}).get("status") != "installed":
+            self.app.error("Build local server", f"Install patch source {pid} first (Patches "
+                                                 f"tab: Install patch) — its repo is cloned then.")
+            return
+        self.app.start_job("build server from " + pid, self.c.server_build, pid,
+                           locks=(f"patch:{pid}", f"build:{pid}"))
 
     def remove(self):
         sid = self.selected()
@@ -163,11 +186,14 @@ class LocalServerTab:
         what = ("Its build, logs and database are deleted." if rec.get("kind") == "built" else
                 f"The server folder {rec.get('dir')} itself is not touched.")
         if self.app.ask("Remove local server", f"Remove local server {sid}? {what}"):
-            self.app.start_job("remove server " + sid, self.c.server_remove, sid)
+            self.app.start_job("remove server " + sid, self.c.server_remove, sid,
+                               locks=(f"server:{sid}",) + ((f"build:{rec['source']}",)
+                                                          if rec.get("source") else ()))
 
     def start(self):
         if self.pid:
-            self.app.start_job(f"start server {self.pid}", self.c.server_start, self.pid)
+            self.app.start_job(f"start server {self.pid}", self.c.server_start, self.pid,
+                               locks=(f"server:{self.pid}",))
 
     def stop(self):
         if self.pid:
@@ -207,4 +233,48 @@ def add_existing_server(app):
                                   parent=app.root)
     if name is None:
         return
-    app.start_job("add existing server", app.c.server_add_existing, d, name.strip(), jar)
+    got = choose_database(app, d)
+    if got is None:
+        return
+    dbpath, new = got
+    app.start_job("add existing server", app.c.server_add_existing, d, name.strip(), jar,
+                  None, None, dbpath, new)
+
+
+NEW_DB = "Start a NEW, empty database (in the launcher's data folder)"
+PICK_DB = "Choose another folder..."
+RUNNING_DB = "Use the MongoDB that is running on port {port} (no data folder)"
+
+
+def choose_database(app, server_dir, current=None):
+    """Which MongoDB data dir an existing server uses. Detected ones (next to the server) are
+    offered first; the user can pick a folder, or explicitly ask for a new empty database.
+    Returns (dbpath or None, new_db) or None (cancelled)."""
+    from tkinter import filedialog
+    from ..common import port_up
+    found, port = app.c.mongo_candidates(server_dir)
+    opts = ([current] if current and current not in found else []) + found
+    running = port_up(f"127.0.0.1:{port}")
+    extra = ([RUNNING_DB.format(port=port)] if running and not found else []) + [PICK_DB, NEW_DB]
+    prompt = (f"The server's database (its config.json uses MongoDB port {port}).\n"
+              + (f"Found next to the server: {len(found)} data folder(s) — the first one is "
+                 f"selected." if found else
+                 "No MongoDB data folder was found next to the server — choose the one it "
+                 "uses (the folder mongod runs with --dbpath)."))
+    pick = choice_dialog(app.root, "Server database", prompt, opts + extra)
+    if pick is None:
+        return None
+    if pick == NEW_DB:
+        if not app.ask("Server database", "Start a NEW, EMPTY database for this server? Its "
+                                          "existing accounts and progress will not be there."):
+            return None
+        return None, True
+    if pick == PICK_DB:
+        d = filedialog.askdirectory(parent=app.root, title="MongoDB data folder (has WiredTiger files)",
+                                    initialdir=os.path.dirname(server_dir.rstrip(os.sep)) or None)
+        if not d:
+            return None
+        return d, False
+    if pick.startswith("Use the MongoDB that is running"):
+        return None, False
+    return pick, False

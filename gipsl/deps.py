@@ -47,11 +47,35 @@ def _tk_ok():
         return False, str(e)
 
 
+def is_store_alias(p):
+    """The Microsoft Store 'python3.exe' alias under ...\\WindowsApps\\ only opens the Store."""
+    return bool(p) and "\\windowsapps\\" in p.lower().replace("/", "\\")
+
+
+def real_python(names=None):
+    """A system Python that really runs (skips Store aliases; `-c print(1)` with a timeout)."""
+    names = names or (("py", "python3", "python") if os.name == "nt" else ("python3", "python"))
+    for n in names:
+        p = shutil.which(n)
+        if not p or is_store_alias(p):
+            continue
+        try:
+            from .common import run_hidden
+            r = run_hidden([p, "-c", "print(1)"], capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout.strip() == "1":
+                return p
+        except (OSError, Exception):
+            continue
+    return None
+
+
 def _py_ok():
     if not frozen():
         return True, sys.executable
-    p = shutil.which("python3") or shutil.which("python") or (shutil.which("py") if os.name == "nt" else None)
-    return bool(p), p or "no python3 on PATH"
+    # build steps and the Linux security-file stand-in run inside the launcher itself
+    # (`--internal runpy`): a system Python is optional
+    p = real_python()
+    return True, p or f"built in ({sys.executable} --internal runpy)"
 
 
 def _which(*names):
@@ -90,6 +114,10 @@ DEPS = {
                           "apt-get": "Debian/Ubuntu need MongoDB's own apt repo (mongodb-org); ",
                           "dnf": "Fedora needs MongoDB's own yum repo (mongodb-org); ",
                           "zypper": "openSUSE needs MongoDB's own repo (mongodb-org); "}},
+    "git-lfs": {"why": "Git LFS (repos that store large files in LFS, e.g. server resources)",
+                "pkgs": {"pacman": ["git-lfs"], "apt-get": ["git-lfs"], "dnf": ["git-lfs"],
+                         "zypper": ["git-lfs"]}, "winget": "GitHub.GitLFS",
+                "page": "https://git-lfs.com/"},
     "git": {"why": "git (patch sources, server builds)",
             "pkgs": {m: ["git"] for m in PM_ORDER}, "winget": "Git.Git",
             "page": "https://git-scm.com/downloads"},
@@ -113,7 +141,20 @@ DEPS = {
            "pkgs": {"pacman": ["tk"], "apt-get": ["python3-tk"], "dnf": ["python3-tkinter"],
                     "zypper": ["python3-tk"]}, "info_only_frozen": True},
 }
-CHECKS = {"python": _py_ok, "git": _which("git"), "7z": _7z_ok, "gcc": _which("gcc"),
+def _lfs_ok():
+    import subprocess
+    if not shutil.which("git"):
+        return False, "no git"
+    try:
+        from .common import run_hidden
+        r = run_hidden(["git", "lfs", "version"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False, "git lfs not runnable"
+    return (r.returncode == 0, (r.stdout.strip() or "git lfs") if r.returncode == 0
+            else "git lfs is not installed")
+
+
+CHECKS = {"python": _py_ok, "git": _which("git"), "git-lfs": _lfs_ok, "7z": _7z_ok, "gcc": _which("gcc"),
           "openssl": _which("openssl"), "curl": _which("curl"), "rsync": _which("rsync"),
           "mongod": _which("mongod"), "tk": _tk_ok}
 

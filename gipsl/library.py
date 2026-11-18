@@ -27,12 +27,14 @@ def scan(settings):
             continue
         seen.add(rp)
         try:
-            v = over.get(rp) or detect_installed(path)[0]
+            v = over.get(rp) or detect_installed(path, quiet=True)[0]
         except SystemExit:
             base = os.path.basename(path)
             v = base if VERSION_RE.match(base) else "?"
+        info = (settings["game_info"] or {}).get(rp) or {}
         out.append({"version": v, "path": path, "source": src,
-                    "languages": installed_languages(path)})
+                    "languages": installed_languages(path),
+                    "content_hash": info.get("content_hash"), "modified": info.get("modified")})
     out.sort(key=lambda e: version_key(e["version"]) if e["version"] != "?" else (), reverse=True)
     return out
 

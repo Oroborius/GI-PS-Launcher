@@ -16,6 +16,12 @@ APP = os.path.abspath(os.path.join(SPECPATH, '..'))
 sys.path.insert(0, APP)            # so collect_submodules finds the gipsl package
 hidden = collect_submodules('gipsl') + ['tkinter', 'tkinter.ttk', 'tkinter.filedialog',
                                         'tkinter.messagebox', 'tkinter.scrolledtext']
+# `--internal runpy` runs a patch repo's stdlib-only helper scripts (build steps, the Linux
+# security-file stand-in) inside the frozen launcher: bundle what such scripts commonly import
+hidden += ['runpy', 'argparse', 'json', 'hashlib', 'struct', 'shutil', 'ssl', 'socket',
+           'socketserver', 'http.server', 'http.client', 'urllib.request', 'zipfile', 'tarfile',
+           'gzip', 'base64', 'binascii', 'pathlib', 'tempfile', 'subprocess', 'threading',
+           'select', 'selectors', 'datetime', 'logging', 'configparser', 'csv', 'io', 're']
 # Pillow (optional): decodes the GUI background art (webp/jpeg). Bundled when the build
 # interpreter has it (`pip install pillow`); without it the app falls back to the plain theme.
 try:
