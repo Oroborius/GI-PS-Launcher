@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+# GenshinManager runtime cache
+GenshinManager/version-cache.json
+# never commit game files, installs, HoYo payloads or patch binaries
+Genshin/
+*-launcher/
+*.dll
+*.exe
+*.sys
+*.blk
+*.pck
+*.7z
+*.7z.[0-9][0-9][0-9]
+*.jar
+secfile/
+*.bin
+*.pem
+logs/
+*.log
