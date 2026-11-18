@@ -506,9 +506,17 @@ def server_spec(settings, sid):
         r["mongo_port"] = port
         settings.put_server(sid, r)
         log(f"MongoDB port {port} saved to local server {sid}")
+    # Settings from the linked patch source's current patcher.cfg win over the copy taken at build
+    # time, so `patch-source update` alone delivers new config_set lines (e.g. account.autoCreate).
+    config_set = rec.get("config_set") or []
+    src = rec.get("source")
+    if src and src in settings.patch_sources():
+        latest = (settings.get_patch(src).get("server_cfg") or {}).get("config_set")
+        if latest:
+            config_set = latest
     return {"dir": server_dir(settings, sid), "artifact": rec["artifact"], "java": rec.get("java"),
             "mongo_port": rec.get("mongo_port") or 27017,
-            "config_set": [(p, v) for p, v in rec.get("config_set") or []],
+            "config_set": [(p, v) for p, v in config_set],
             "logs": logs, "mongo_dir": mongo_dir, "on_mongo_port": on_port}
 
 
