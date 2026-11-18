@@ -73,6 +73,8 @@ database 3.1.1 created in `<data>/servers/<id>/mongodb/` is left untouched.
   *Add existing server…* (folder + name + its database, no repo URL), *Build from patch
   source…*, *Database…*, *Remove*;
   *Start* / *Stop*, live log (packet lines filterable) and console for the selected server.
+  A running build shows its progress here (and in the status bar), like downloads: a bar,
+  *step k/N: <stage>* with % / elapsed / ETA, and a detail line (git transfer, gradle task).
 * **Settings** — paths, Linux runner/prefix overrides (not shown on Windows), TLS for the forwarder, dependencies,
   appearance, **Open log folder** and **Save diagnostics…**.
 
@@ -241,6 +243,13 @@ is rejected as unknown by launchers before 3.2.)
   On Windows `./gradlew` runs `gradlew.bat` through cmd.
 * Every step's output goes to the job log and `launcher.log`; a failed step's error (and the
   GUI error dialog) shows its last 30 lines.
+* **Build progress** (3.2.2): a server build runs in stages — fetch server repo, fetch resources
+  repo (+ Git LFS), build steps, gradle build, finish — weighted by the server's last build
+  (defaults until then: resources and gradle dominate). git fetch/checkout/`lfs pull` report
+  their `--progress` %; gradle steps get `--console=plain` and move by `> Task` lines against
+  the last build's task count (10 before the first build). The CLI shows one updating line on a
+  terminal; the job log keeps the full output, git's progress collapsed to the last line of
+  each phase.
 
 ## Reporting a problem: send us the diagnostics zip
 

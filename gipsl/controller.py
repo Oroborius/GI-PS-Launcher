@@ -19,15 +19,17 @@ class ConfirmRequest:
 
 class Job:
     """fn(*args, **kw) in a worker thread. Events from poll():
-    ("log", line) ("progress", done, total, label) ("overall", info) ("confirm", ConfirmRequest)
-    ("done", ok: bool, message: str)."""
+    ("log", line) ("progress", done, total, label) ("overall", info) ("build", info)
+    ("confirm", ConfirmRequest) ("done", ok: bool, message: str). "build" = a server build's
+    staged progress (common.BuildProgress.info())."""
     def __init__(self, name, fn, *args, **kw):
         self.name, self.fn, self.args, self.kw = name, fn, args, kw
         self.q = queue.Queue()
         self.ctx = JobContext(log=lambda m: self.q.put(("log", m)),
                               progress=lambda d, t, l="": self.q.put(("progress", d, t, l)),
                               confirm=self._confirm,
-                              overall=lambda info: self.q.put(("overall", info)))
+                              overall=lambda info: self.q.put(("overall", info)),
+                              build=lambda info: self.q.put(("build", info)))
         self.done = threading.Event()
         self.ok = None
         self.result = None

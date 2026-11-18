@@ -34,6 +34,19 @@ class LocalServerTab:
                             "servers are used in place (no repo needed). Launching against "
                             "127.0.0.1:8088 offers to start the linked server.",
                   style="Hint.TLabel").grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        # progress of a running server build (hidden until one runs): bar, step + %, detail
+        self.bpf = ttk.Frame(top)
+        self.bpf.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.bpf.columnconfigure(0, weight=1)
+        self.bp_bar = ttk.Progressbar(self.bpf, mode="determinate", maximum=1000)
+        self.bp_bar.grid(row=0, column=0, sticky="ew")
+        self.bp_text = tk.StringVar()
+        self.bp_detail = tk.StringVar()
+        ttk.Label(self.bpf, textvariable=self.bp_text, font=("TkDefaultFont", 11, "bold")).grid(
+            row=1, column=0, sticky="w", pady=(4, 0))
+        WrapLabel(self.bpf, textvariable=self.bp_detail, style="Hint.TLabel").grid(
+            row=2, column=0, sticky="ew")
+        self.bpf.grid_remove()
         ctl = ttk.Frame(f)
         ctl.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         ctl.columnconfigure(2, weight=1)
@@ -135,6 +148,38 @@ class LocalServerTab:
         self.n += 1
         if self.n % STATUS_EVERY == 0:
             self.poll_status()
+
+    # ---- build progress
+    def show_build(self, info):
+        """A running server build's staged progress (the job's ("build", info) events)."""
+        from ..common import fmt_eta
+        try:
+            self.bpf.grid()
+        except tk.TclError:
+            pass
+        self.bp_bar.configure(value=int(info["pct"] * 10))
+        txt = f"Building: {info['pct']:.1f}% — step {info['step']}/{info['steps']}: {info['name']}"
+        txt += f"   {fmt_eta(info.get('elapsed'))} elapsed"
+        if info.get("eta") is not None and info.get("state") == "running":
+            txt += f"   ETA ~{fmt_eta(info['eta'])}"
+        if info.get("state") in ("failed", "cancelled"):
+            txt = f"Build {info['state']} at step {info['step']}/{info['steps']}: {info['name']}"
+        self.bp_text.set(txt)
+        self.bp_detail.set(info.get("detail") or "")
+
+    def build_done(self, job):
+        if job.ok and job.result:
+            self.bp_bar.configure(value=1000)
+            self.bp_text.set("Build finished" + (f": {job.result}" if isinstance(job.result, str)
+                                                 else ""))
+            self.bp_detail.set("")
+        elif job.ok:
+            self.bp_text.set("Build not done (declined)")
+        else:
+            self.bp_text.set("Build cancelled" if job.error == "cancelled" else "Build failed")
+            self.bp_detail.set(("" if job.error == "cancelled" else
+                                (job.error or "failed").splitlines()[0][:300] + " — ")
+                               + "Build again, or Remove")
 
     # ---- actions
     def add_existing(self):

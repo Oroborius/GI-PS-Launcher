@@ -50,9 +50,9 @@ class LauncherError(SystemExit):
 class JobContext:
     """Per-thread hooks a front end installs for a worker: log lines, progress, confirmation
     dialogs and cancellation (child processes registered here are killed on cancel)."""
-    def __init__(self, log=None, progress=None, confirm=None, overall=None):
+    def __init__(self, log=None, progress=None, confirm=None, overall=None, build=None):
         self._log, self._progress, self._confirm = log, progress, confirm
-        self._overall = overall
+        self._overall, self._build = overall, build
         self.cancelled = threading.Event()
         self.procs = set()
         self.lock = threading.Lock()
@@ -72,6 +72,13 @@ class JobContext:
         """Overall download progress (Overall.info() dict); False = no front end for it."""
         if self._overall:
             self._overall(info)
+            return True
+        return False
+
+    def build(self, info):
+        """Staged server-build progress (BuildProgress.info() dict); False = no front end."""
+        if self._build:
+            self._build(info)
             return True
         return False
 
@@ -119,10 +126,46 @@ def flog(msg, level=20):
             pass
 
 
+# the CLI's updating status line (a server build on a terminal); None = none shown
+_status = [None]
+
+
+def _clear_seq(prev):
+    """Erase the status line: an ANSI erase-line, or on Windows (consoles without VT
+    processing would print it literally) blanks over it."""
+    if os.name == "nt":
+        return "\r" + " " * len(prev or "") + "\r"
+    return "\r\x1b[K"
+
+
 def _out(*a, **kw):
-    """print() that survives a windowed exe without stdout/stderr."""
+    """print() that survives a windowed exe without stdout/stderr. While a CLI status line is
+    shown, it is cleared first and drawn again below the printed line."""
+    st = _status[0]
     try:
+        if st is not None:
+            sys.stdout.write(_clear_seq(st))
         print(*a, **kw)
+        if st is not None:
+            sys.stdout.write(st)
+            sys.stdout.flush()
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
+def status_line(text):
+    """Draw (or with None: clear) the CLI's single updating status line."""
+    try:
+        prev = _status[0]
+        if text is None:
+            if prev is not None:
+                _status[0] = None
+                sys.stdout.write(_clear_seq(prev))
+                sys.stdout.flush()
+            return
+        _status[0] = text
+        sys.stdout.write(_clear_seq(prev) + text)
+        sys.stdout.flush()
     except (AttributeError, OSError, ValueError):
         pass
 
@@ -152,6 +195,11 @@ def check_cancel():
 
 
 def progress(done, total, label=""):
+    bp = getattr(_tls, "build", None)
+    if bp is not None:                      # a server build: its staged progress owns the bar
+        if total:
+            bp.set_detail(f"{label} {done * 100 // total}%".strip())
+        return
     ov = getattr(_tls, "overall", None)
     if ov is not None:                      # a download with overall progress is running
         if label.startswith("verify"):
@@ -306,6 +354,176 @@ def current_overall():
     return getattr(_tls, "overall", None)
 
 
+# ================================================================= staged build progress
+# relative weights of the build stages (used until a server has its own measured durations)
+BUILD_WEIGHTS = {"server": 15, "resources": 35, "steps": 5, "gradle": 40, "finish": 5}
+BUILD_STAGE_NAMES = {"server": "fetch server repo", "resources": "fetch resources repo",
+                     "steps": "apply patches / build steps", "gradle": "gradle build",
+                     "finish": "finish (artifact check, config)"}
+
+
+def fmt_build(info, detail=False):
+    """'41.8% · step 2/5: fetch resources repo · 1:02 elapsed · ETA ~3:10' (+ ' — detail')."""
+    st = info.get("state")
+    head = (f"{info['pct']:.1f}%" if st in ("running", "done") else st or "") + \
+        f" · step {info['step']}/{info['steps']}: {info['name']}"
+    parts = [head, f"{fmt_eta(info.get('elapsed'))} elapsed"]
+    if info.get("eta") is not None and st == "running":
+        parts.append(f"ETA ~{fmt_eta(info['eta'])}")
+    line = " · ".join(parts)
+    if detail and info.get("detail"):
+        line += " — " + info["detail"]
+    return line
+
+
+class BuildProgress:
+    """Overall progress of a server build, in stages: `stages` = [(key, name)]; each stage's
+    weight (BUILD_WEIGHTS, or `weights` such as the durations of the last build) is
+    renormalized over the stages present. start(key) moves forward only (never back), set(frac)
+    is the fraction of the current stage (never decreases). The overall % is monotonic and is
+    exactly 100 only at finish(). Emits at most every `interval` s (stage changes and the end
+    always) to the job (GUI) or as one updating terminal line (CLI). Context manager: progress()
+    calls, git transfers and build steps inside it feed it."""
+    def __init__(self, stages, weights=None, interval=0.25, emit=None, now=time.monotonic):
+        self.stages = [(k, n or BUILD_STAGE_NAMES.get(k, k)) for k, n in stages]
+        w = dict(BUILD_WEIGHTS)
+        w.update(weights or {})
+        raw = [max(float(w.get(k, 5) or 0), 0.001) for k, _ in self.stages]
+        tot = sum(raw) or 1.0
+        self.weights = [x / tot for x in raw]
+        self.idx, self.frac, self.detail, self.state = -1, 0.0, "", "running"
+        self.interval, self._emit, self._now = interval, emit, now
+        self.t0 = self._st0 = now()
+        self.durations = {}
+        self.tasks = 0                         # gradle `> Task` lines seen
+        self.expected_tasks = 10               # estimate (the last build's count)
+        self._pct = 0.0
+        self._last_emit = -1e9
+        self._lock = threading.Lock()
+
+    def keys(self):
+        return [k for k, _ in self.stages]
+
+    def current(self):
+        return self.stages[self.idx][0] if self.idx >= 0 else None
+
+    # ---- updates
+    def _close_stage(self, t):
+        if self.idx >= 0:
+            k = self.stages[self.idx][0]
+            self.durations[k] = round(self.durations.get(k, 0) + t - self._st0, 2)
+
+    def start(self, key, detail=""):
+        """Enter stage `key` (forward only: an earlier/unknown key just updates the detail)."""
+        keys = self.keys()
+        i = keys.index(key) if key in keys else -1
+        if i <= self.idx:
+            self.set_detail(detail, force=bool(detail))
+            return
+        t = self._now()
+        with self._lock:
+            self._close_stage(t)
+            self.idx, self.frac, self.detail, self._st0 = i, 0.0, detail, t
+        log(f"build step {i + 1}/{len(self.stages)}: {self.stages[i][1]}")
+        self.tick(True)
+
+    def set(self, frac, detail=None):
+        with self._lock:
+            self.frac = max(self.frac, min(max(float(frac), 0.0), 1.0))
+            if detail is not None:
+                self.detail = detail
+        self.tick()
+
+    def set_detail(self, detail, force=False):
+        self.detail = detail
+        self.tick(force)
+
+    def task(self, name, outcome=""):
+        """One gradle task started: the gradle stage moves by tasks seen / expected (never
+        past 97% until the step ends)."""
+        self.tasks += 1
+        exp = max(self.expected_tasks, 1)
+        self.set(min(self.tasks / exp, 0.97),
+                 f"{name}{' ' + outcome if outcome else ''} (task {self.tasks}/~{max(exp, self.tasks)})")
+
+    def finish(self):
+        t = self._now()
+        with self._lock:
+            self._close_stage(t)
+            self.idx = len(self.stages) - 1
+            self.frac, self.state, self.detail = 1.0, "done", "finished"
+        self.tick(True)
+
+    def fail(self, msg):
+        t = self._now()
+        with self._lock:
+            self._close_stage(t)
+            self.state = "cancelled" if msg == "cancelled" else "failed"
+            self.detail = (msg or "").splitlines()[0][:200] if msg else self.state
+        self.tick(True)
+
+    # ---- math
+    def pct(self):
+        if self.state == "done":
+            return 100.0
+        if self.idx < 0:
+            return 0.0
+        p = 100.0 * (sum(self.weights[:self.idx]) + self.weights[self.idx] * self.frac)
+        self._pct = max(self._pct, min(p, 99.9))
+        return self._pct
+
+    def info(self):
+        t = self._now()
+        pct = self.pct()
+        el = t - self.t0
+        eta = None
+        if self.state == "running" and pct >= 3 and el >= 5:
+            eta = el * (100 - pct) / pct
+        i = max(self.idx, 0)
+        return {"kind": "build", "pct": pct, "step": i + 1, "steps": len(self.stages),
+                "key": self.stages[i][0] if self.stages else "",
+                "name": self.stages[i][1] if self.stages else "", "detail": self.detail,
+                "elapsed": el, "eta": eta, "state": self.state, "tasks": self.tasks}
+
+    def tick(self, force=False):
+        t = self._now()
+        with self._lock:
+            if not force and t - self._last_emit < self.interval:
+                return
+            self._last_emit = t
+            info = self.info()
+        self.emit(info)
+
+    def emit(self, info):
+        if self._emit:
+            self._emit(info)
+            return
+        c = ctx()
+        if c is not None and c.build(info):
+            return
+        if c is None and sys.stdout is not None and sys.stdout.isatty():
+            width = shutil.get_terminal_size((100, 20)).columns - 1
+            status_line(("[gipsl] " + fmt_build(info, detail=True))[:max(width, 20)])
+
+    # ---- context
+    def __enter__(self):
+        self._prev = getattr(_tls, "build", None)
+        _tls.build = self
+        self.tick(True)
+        return self
+
+    def __exit__(self, et, ev, tb):
+        if et is not None and self.state == "running":
+            self.fail("cancelled" if str(ev) == "cancelled" else str(ev) or et.__name__)
+        _tls.build = self._prev
+        status_line(None)
+        return False
+
+
+def current_build():
+    return getattr(_tls, "build", None)
+
+
 def confirm(prompt, yes=False, details="", labels=None):
     """Ask before doing something. Front ends: a GUI dialog (JobContext.confirm; `labels` =
     (yes text, no text) for its buttons), or y/N on a terminal. No terminal and no --yes = No."""
@@ -314,6 +532,7 @@ def confirm(prompt, yes=False, details="", labels=None):
     c = ctx()
     if c is not None:
         return c.confirm(prompt, details, labels)
+    status_line(None)                # a build's CLI status line must not run into the question
     if details:
         print(details, flush=True)
     if sys.stdin is None or not sys.stdin.isatty():

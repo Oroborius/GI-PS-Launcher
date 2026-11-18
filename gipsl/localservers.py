@@ -21,8 +21,8 @@ is stored in the record (mongo_dbpath) and mongod is started on it, on the port 
 config.json. The launcher never silently creates a new, empty database for an existing server."""
 import json, os, re, time, zipfile
 
-from .common import (PATCH_CFG, ResourceLock, confirm, contained, die, log, remove_or_die,
-                     rmtree)
+from .common import (PATCH_CFG, BuildProgress, ResourceLock, confirm, contained, die,
+                     fmt_eta, log, remove_or_die, rmtree)
 from .steps import fill, git_fetch, java_major, need_git, run_steps
 from . import profiles
 from .profiles import host_os, make_id
@@ -413,16 +413,64 @@ def _build_locked(settings, source, srv, sid, old, home, osname, yes):
             from .server import java_hint
             die(f"java {srv['java']}+ is required to build the server, found {jm} "
                 f"({java_hint(srv['java'])})")
+    rec0 = settings.get_server(sid)
+    bp = BuildProgress(build_stages(srv, values, osname), build_weights(rec0, srv, values, osname))
+    stats = rec0.get("build_stats") or {}
+    bp.expected_tasks = int(stats.get("gradle_tasks") or DEFAULT_GRADLE_TASKS)
+    with bp:
+        scommit = _build_steps(settings, source, srv, sid, home, target, values, osname, keep,
+                               bp)
+    stats = {"stages": bp.durations, "gradle_tasks": bp.tasks or stats.get("gradle_tasks"),
+             "secs": round(sum(bp.durations.values()), 1)}
+    rec = settings.get_server(sid)
+    rec["build_stats"] = stats
+    settings.put_server(sid, rec)
+    log(f"local server {sid!r} built at {scommit[:12]} ({target}) in {fmt_eta(stats['secs'])}"
+        + (f", {bp.tasks} gradle tasks" if bp.tasks else ""))
+    return sid
+
+
+DEFAULT_GRADLE_TASKS = 10           # gradle `> Task` lines expected before a server's first build
+
+
+def build_stages(srv, values, osname):
+    """The stages a build of `srv` goes through: [(key, name)] (absent ones left out)."""
+    from .steps import GRADLE_RE
+    cmds = [fill(c, values, osname) for c in srv.get("build") or []]
+    st = [("server", None)]
+    if srv.get("resources_repo"):
+        st.append(("resources", None))
+    if any(not GRADLE_RE.search(c) for c in cmds):
+        st.append(("steps", None))
+    if any(GRADLE_RE.search(c) for c in cmds):
+        st.append(("gradle", None))
+    st.append(("finish", None))
+    return st
+
+
+def build_weights(rec, srv, values, osname):
+    """Stage weights: the measured stage durations of this server's last build when it had the
+    same stages (min 1 s each), else the defaults (common.BUILD_WEIGHTS)."""
+    durs = ((rec or {}).get("build_stats") or {}).get("stages") or {}
+    keys = [k for k, _ in build_stages(srv, values, osname)]
+    if keys and all(isinstance(durs.get(k), (int, float)) for k in keys):
+        return {k: max(float(durs[k]), 1.0) for k in keys}
+    return None
+
+
+def _build_steps(settings, source, srv, sid, home, target, values, osname, keep, bp):
     keep_cfg = None
     os.makedirs(home, exist_ok=True)
     if keep:
         keep_cfg = os.path.join(home, "config.json.keep")
         import shutil
         shutil.copy2(os.path.join(target, "config.json"), keep_cfg)
+    bp.start("server", f"{srv['repo']} @ {srv['ref']}")
     remove_or_die(target, f"the old server checkout {target}")
     log(f"fetching server {srv['repo']} @ {srv['ref']}")
     scommit = git_fetch(srv["repo"], srv["ref"], target, "server")
     if srv.get("resources_repo"):
+        bp.start("resources", srv["resources_repo"])
         rdir = contained(target, srv.get("resources_dir") or "resources", "resources_dir")
         if os.path.exists(rdir):
             if os.listdir(rdir):
@@ -432,6 +480,7 @@ def _build_locked(settings, source, srv, sid, old, home, osname, yes):
         git_fetch(srv["resources_repo"], srv.get("resources_ref"), rdir, "resources")
     os.makedirs(values["stage"], exist_ok=True)
     run_steps(srv.get("build") or [], target, values, osname, "server")
+    bp.start("finish", "checking the artifact")
     rmtree(values["stage"])
     art = contained(target, srv["artifact"], "artifact")
     if not os.path.isfile(art):
@@ -449,8 +498,8 @@ def _build_locked(settings, source, srv, sid, old, home, osname, yes):
     settings.put_server(sid, rec)
     if not settings.get_patch(source).get("server_id"):
         profiles.link_server(settings, source, sid)
-    log(f"local server {sid!r} built at {scommit[:12]} ({target})")
-    return sid
+    bp.finish()
+    return scommit
 
 
 def remove_server(settings, sid):

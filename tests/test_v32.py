@@ -679,10 +679,12 @@ finally:
     common.frozen, sys.executable = _real_frozen, _real_exe
 check("Windows frozen: `python3 script` -> the launcher exe `--internal runpy script` (no python3 needed)",
       fw == '"C:\\Games\\GI-PS-Launcher\\gi-ps-launcher.exe" --internal runpy "C:\\p\\repo"/bin/remove-openstates.py --in x')
-check("Windows: ./gradlew -> gradlew (gradlew.bat via cmd) with --no-daemon", fg == "gradlew jar --no-daemon")
-check("Linux: gradle steps also get --no-daemon; GRADLE_OPTS disables the daemon",
-      STEPS.fill("./gradlew jar", _vals, "linux") == "./gradlew jar --no-daemon"
-      and STEPS.fill("./gradlew jar --no-daemon", _vals, "linux") == "./gradlew jar --no-daemon"
+check("Windows: ./gradlew -> gradlew (gradlew.bat via cmd) with --no-daemon --console=plain",
+      fg == "gradlew jar --no-daemon --console=plain")
+check("Linux: gradle steps also get --no-daemon (+ --console=plain, 3.2.2); GRADLE_OPTS disables "
+      "the daemon", STEPS.fill("./gradlew jar", _vals, "linux") == "./gradlew jar --no-daemon --console=plain"
+      and STEPS.fill("./gradlew jar --no-daemon", _vals, "linux") == "./gradlew jar --no-daemon --console=plain"
+      and STEPS.fill("./gradlew jar --console=rich", _vals, "linux") == "./gradlew jar --console=rich --no-daemon"
       and "-Dorg.gradle.daemon=false" in STEPS.step_env()["GRADLE_OPTS"]
       and STEPS.fill("cp build.gradle x", _vals, "linux") == "cp build.gradle x")
 _rp = os.path.join(V, "rp")
@@ -713,8 +715,9 @@ try:
 finally:
     os.name = _real_os
     STEPS.stream_run, STEPS.run_hidden = _real_sr, _real_srh
-check("Windows: the gradle step runs `gradlew jar --no-daemon` in the dir with gradlew.bat "
-      "(shell), daemon disabled in its env", _ran and _ran[0][0] == "gradlew jar --no-daemon"
+check("Windows: the gradle step runs `gradlew jar --no-daemon --console=plain` in the dir with "
+      "gradlew.bat (shell), daemon disabled in its env",
+      _ran and _ran[0][0] == "gradlew jar --no-daemon --console=plain"
       and _ran[0][1]["shell"] and _ran[0][1]["cwd"] == _gw
       and "-Dorg.gradle.daemon=false" in _ran[0][1]["env"]["GRADLE_OPTS"])
 check("... after the failure the gradle daemon is stopped (cmd /c gradlew.bat --stop)",
@@ -843,7 +846,12 @@ finally:
 check("git progress: 'remote: Counting/Compressing objects' and 'Receiving objects' lines move "
       "the progress instead of flooding the log", rc_ == 0 and (42, "resources: receiving objects") in _lines
       and any(l == "resources: counting objects" for _, l in _lines)
-      and not any("objects" in m for m in _logs) and any("Total 100" in m for m in _logs))
+      and any("Total 100" in m for m in _logs))
+check("git progress (3.2.2): the \\r spam is collapsed — only the LAST line of each phase is "
+      "logged, once, in order", [m for m in _logs if "objects" in m] == [
+          "resources: remote: Counting objects: 100% (10/10), done.",
+          "resources: remote: Compressing objects:  50% (5/10)",
+          "resources: Receiving objects: 100% (100/100), done."])
 OUTL = os.path.join(V, "packedlock")
 os.makedirs(os.path.join(OUTL, "7.0.0", ".lock"))
 put(os.path.join(OUTL, "7.0.0", ".lock", "pid"), "999999")       # a crashed run's lock

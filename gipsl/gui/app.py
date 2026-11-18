@@ -339,6 +339,15 @@ class App:
                     elif lib is not None and hasattr(lib, "show_overall"):
                         lib.show_overall(info)
                         j.overall_seen = True
+                elif kind == "build":                # a server build (any tab may start one)
+                    info = ev[1]
+                    from ..common import fmt_build
+                    self.pbar.configure(value=int(info["pct"] * 10))
+                    self.status.set(f"{j.name}: {fmt_build(info, detail=True)}")
+                    loc = self.tabs.get("local")
+                    if loc is not None and hasattr(loc, "show_build"):
+                        loc.show_build(info)
+                        j.build_seen = True
                 elif kind == "confirm":
                     if lines:
                         self.log.append(lines)
@@ -360,6 +369,9 @@ class App:
                 lib = self.tabs.get("library")
                 if getattr(j, "overall_seen", False) and lib is not None:
                     lib.overall_done(j)
+                loc = self.tabs.get("local")
+                if getattr(j, "build_seen", False) and loc is not None:
+                    loc.build_done(j)
                 if on_done:
                     try:
                         on_done(j)

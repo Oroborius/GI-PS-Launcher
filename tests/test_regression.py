@@ -199,8 +199,8 @@ check("#9 identical .orig: nothing rotated", len(os.listdir(g)) == n_before)
 vals = {"repo": r"C:\Users\me\My Repo", "server": "D:\\", "stage": r"C:\s", "game": r"C:\g",
         "install": r"C:\i", "tools": r"C:\t"}
 f = steps.fill("gradlew -p {repo} {server} {stage}", vals, "windows")
-check("#10 always double-quoted (3.2: gradle steps get --no-daemon)",
-      f == r'gradlew -p "C:\Users\me\My Repo" "D:\\" "C:\s" --no-daemon')
+check("#10 always double-quoted (3.2: gradle steps get --no-daemon; 3.2.2: --console=plain)",
+      f == r'gradlew -p "C:\Users\me\My Repo" "D:\\" "C:\s" --no-daemon --console=plain')
 for bad in ("%PATH%", "a^b", "a&b", "a|b", "a<b", "a>b", 'a"b'):
     check(f"#10 refuses {bad!r}", dies(steps.fill, "x {repo}", dict(vals, repo="C:\\" + bad), "windows"))
 check("#10 python3 -> quoted interpreter", steps.fill("python3 x.py", vals, "windows").startswith('"'))

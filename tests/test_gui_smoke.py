@@ -626,6 +626,58 @@ if built:
         loc.database()
     check("3.2 Local server: Database... -> 'new empty database' needs a confirmation, then set-db",
           len(_st) == 1 and _st[0][0].__name__ == "server_set_db" and _st[0][1] == (lp, None, True))
+    # 3.2.2: a server build's staged progress -> Local server tab (bar, step, detail) + status bar
+    def _fake_build(fail=False):
+        bp = common.BuildProgress([("server", None), ("gradle", None), ("finish", None)], interval=0)
+        with bp:
+            bp.start("server", "file:///srv.git @ 7.0")
+            bp.set(0.5, "server: Receiving objects:  50% (5/10), 1.00 MiB | 2.00 MiB/s")
+            time.sleep(0.05)
+            bp.start("gradle")
+            bp.expected_tasks = 4
+            bp.task(":compileJava")
+            bp.task(":jar")
+            time.sleep(0.05)
+            if fail:
+                die("server step failed (exit 1): ./gradlew jar")
+            bp.start("finish")
+            bp.finish()
+        return "lunagc"
+    loc.bp_bar.configure.reset_mock()
+    a.pbar.configure.reset_mock()
+    _sb_seen, _st_seen = [], []
+    _real_sb = loc.show_build
+
+    def _spy_sb(info):
+        _sb_seen.append(dict(info))
+        _real_sb(info)
+        _st_seen.append((a.status.get(), loc.bp_text.get(), loc.bp_detail.get()))
+    with mock.patch.object(loc, "show_build", _spy_sb), \
+         mock.patch.object(lib, "show_overall") as _so:
+        jbb = a.start_job("build server from p1", _fake_build)
+        _pump_until(jbb)
+    _vals = [cl[1].get("value") for cl in loc.bp_bar.configure.call_args_list]
+    _pv = [cl[1].get("value") for cl in a.pbar.configure.call_args_list if "value" in cl[1]]
+    check("3.2.2 build progress: Local server tab bar moves through the stages to 1000 (finished)",
+          jbb.ok and _vals and _vals[-1] == 1000 and any(0 < v < 1000 for v in _vals[:-1])
+          and _vals[:-1] == sorted(_vals[:-1]))
+    check("3.2.2 build progress: step k/N + name + elapsed shown (bold line), detail line = git/"
+          "gradle detail", any("step 1/3: fetch server repo" in t and "elapsed" in t for _, t, _ in _st_seen)
+          and any("Receiving objects" in d for _, _, d in _st_seen)
+          and any("step 2/3: gradle build" in t for _, t, _ in _st_seen)
+          and any(":jar" in d and "task 2/~4" in d for _, _, d in _st_seen))
+    check("3.2.2 build progress: status bar shows '<job>: <pct>% · step k/N: <name> ...' and the "
+          "main bar moves", any(s_.startswith("build server from p1: ") and "step 2/3: gradle build" in s_
+                                for s_, _, _ in _st_seen) and any(0 < v < 1000 for v in _pv))
+    check("3.2.2 build progress: never routed to the Game library's download view",
+          not _so.called and _sb_seen and _sb_seen[-1]["state"] == "done")
+    check("3.2.2 build progress: finished -> 'Build finished'", loc.bp_text.get().startswith("Build finished"))
+    jbf = a.start_job("build server from p1", _fake_build, True)
+    _pump_until(jbf)
+    check("3.2.2 build progress: a failed build says so (+ the reason, Build again / Remove)",
+          not jbf.ok and loc.bp_text.get() == "Build failed" and "server step failed" in loc.bp_detail.get()
+          and "Build again" in loc.bp_detail.get())
+    mb.showerror.reset_mock()
     loc.tree.selection.return_value = ()
     a.cancel_jobs()
     answers["yes"] = True

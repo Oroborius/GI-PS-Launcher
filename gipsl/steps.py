@@ -30,23 +30,64 @@ def _git(dest, args, **kw):
                           text=True, **kw)
 
 
-def git_progress(dest, args, label):
-    """A long git transfer (fetch/clone/lfs pull) with --progress: its "Receiving objects:
-    42%" lines move the job progress; everything else is logged. Cancel kills it. Returns
-    (exit code, last lines)."""
+# git/git-lfs progress lines, e.g. "remote: Counting objects:  12% (3/25)",
+# "Receiving objects:  45% (4510/10022), 12.30 MiB | 4.50 MiB/s", "Resolving deltas:  60% (6/10)",
+# "Updating files:  37% (120/324)", "Downloading LFS objects:  37% (123/330), 1.2 GB | 5 MB/s"
+GIT_PCT_RE = re.compile(r'^(?:remote:\s*)?(Receiving objects|Resolving deltas|Counting objects|'
+                        r'Compressing objects|Enumerating objects|Downloading LFS objects|'
+                        r'Filtering content|Updating files|Checking out files):\s+(\d+)%'
+                        r'(?:\s*\((\d+)/(\d+)\))?(?:,\s*(.*?))?\s*$')
+# where each git phase sits inside a fetch stage (fraction of the stage: from, to). A repo
+# without Git LFS jumps from the checkout to the end of the stage.
+GIT_PHASE_SPAN = {
+    "enumerating objects": (0.0, 0.01), "counting objects": (0.0, 0.02),
+    "compressing objects": (0.02, 0.05), "receiving objects": (0.05, 0.60),
+    "resolving deltas": (0.60, 0.66), "updating files": (0.66, 0.72),
+    "checking out files": (0.66, 0.72), "filtering content": (0.66, 0.72),
+    "downloading lfs objects": (0.72, 0.99)}
+
+
+def parse_git_progress(line):
+    """A git/git-lfs progress line -> {"phase", "pct", "done", "total", "rest", "final"} (phase
+    lower case; rest e.g. "12.30 MiB | 4.50 MiB/s"; final: the phase's "done." line), or None."""
+    m = GIT_PCT_RE.match(line.strip())
+    if not m:
+        return None
+    rest = (m.group(5) or "").strip()
+    final = rest.endswith("done.") or rest == "done"
+    rest = re.sub(r',?\s*done\.?$', "", rest).strip()
+    return {"phase": m.group(1).lower(), "pct": int(m.group(2)),
+            "done": int(m.group(3)) if m.group(3) else None,
+            "total": int(m.group(4)) if m.group(4) else None, "rest": rest, "final": final}
+
+
+def git_stage_frac(phase, pct):
+    a, b = GIT_PHASE_SPAN.get(phase, (0.0, 0.0))
+    return a + (b - a) * min(max(pct, 0), 100) / 100.0
+
+
+def git_progress(dest, args, label, env=None):
+    """A long git transfer (fetch/clone/checkout/lfs pull) with --progress: its "Receiving
+    objects: 42%" lines move the job progress (a running server build: its staged progress);
+    everything else is logged. The \r progress spam is collapsed: only the last line of each
+    phase goes to the job log/launcher.log. Cancel kills it. Returns (exit code, last lines)."""
+    from .common import current_build
     c = ctx()
+    bp = current_build()
     cmd = ["git", "-C", dest] + GIT_CFG + args
     flog("run: " + " ".join(cmd))
     p = popen_hidden(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, env=git_env(), **popen_flags())
+                     stdin=subprocess.DEVNULL, env=env or git_env(), **popen_flags())
     if c is not None:
         with c.lock:
             c.procs.add(p)
     tail = collections.deque(maxlen=30)
-    buf, last = b"", None
-    pct_re = re.compile(r'^(?:remote:\s*)?(Receiving objects|Resolving deltas|Counting objects|'
-                        r'Compressing objects|Enumerating objects|Downloading LFS objects|'
-                        r'Filtering content|Updating files|Checking out files):\s+(\d+)%')
+    buf, pending = b"", {}                      # phase -> its latest progress line (not logged yet)
+
+    def flush(keep=None):
+        for ph in [k for k in pending if k != keep]:
+            log(f"{label}: {pending.pop(ph)}")
+
     try:
         while True:
             b = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(4096)
@@ -59,12 +100,14 @@ def git_progress(dest, args, label):
                 line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
-                m = pct_re.match(line)
-                if m:
-                    progress(int(m.group(2)), 100, f"{label}: {m.group(1).lower()}")
-                    if m.group(1) != last or line.endswith("done."):
-                        last = m.group(1)
-                        flog(f"{label}: {line}")
+                g = parse_git_progress(line)
+                if g:
+                    flush(keep=g["phase"])
+                    pending[g["phase"]] = line
+                    if bp is not None:
+                        bp.set(git_stage_frac(g["phase"], g["pct"]), f"{label}: {line}")
+                    else:
+                        progress(g["pct"], 100, f"{label}: {g['phase']}")
                     continue
                 tail.append(line)
                 log(f"{label}: {line}")
@@ -73,6 +116,7 @@ def git_progress(dest, args, label):
         terminate_tree(p)
         raise
     finally:
+        flush()
         if c is not None:
             with c.lock:
                 c.procs.discard(p)
@@ -122,9 +166,10 @@ def git_fetch(url, ref, dest, label="git"):
             r, target = _R(0), ref
     if r.returncode:
         die(f"git fetch {url} {want} failed: {r.stderr.strip()}")
-    r = run(["checkout", "-q", "--detach", target])
-    if r.returncode:
-        die(f"git checkout failed: {r.stderr.strip()}")
+    rc, tail = git_progress(tmp, ["-c", "advice.detachedHead=false", "checkout", "--progress",
+                                  "--detach", target], label)
+    if rc:
+        die("git checkout failed: " + "\n".join(tail[-5:]))
     commit = run(["rev-parse", "HEAD"]).stdout.strip()
     lfs_pull(tmp, label)
     os.replace(tmp, dest)
@@ -177,7 +222,10 @@ def lfs_pull(repo, label="git"):
     r = _git(repo, ["lfs", "install", "--local"])
     if r.returncode:
         die(f"git lfs install failed: {r.stderr.strip() or r.stdout.strip()}")
-    rc, tail = git_progress(repo, ["lfs", "pull", "origin"], label + " lfs")
+    # git-lfs prints its "Downloading LFS objects: 37% (123/330), 1.2 GB | 5 MB/s" meter only
+    # to a terminal unless forced
+    rc, tail = git_progress(repo, ["lfs", "pull", "origin"], label + " lfs",
+                            env=dict(git_env(), GIT_LFS_FORCE_PROGRESS="1"))
     if rc:
         die(f"git lfs pull failed (exit {rc}):\n  " + "\n  ".join(tail[-10:]))
     left = lfs_pointers(repo)
@@ -288,6 +336,8 @@ def fill(cmd, values, osname):
         out = out[2:]                           # ./gradlew -> gradlew (gradlew.bat under cmd)
     if GRADLE_RE.search(out) and "--no-daemon" not in out:
         out += " --no-daemon"                   # no daemon left holding the build's files
+    if GRADLE_RE.search(out) and "--console" not in out:
+        out += " --console=plain"               # one "> Task :name" line per task (progress)
     return out
 
 
@@ -313,25 +363,80 @@ def stop_gradle(cwd, osname):
         pass
 
 
+# gradle (--console=plain): "> Task :compileJava", "> Task :lunagc:jar UP-TO-DATE"
+GRADLE_TASK_RE = re.compile(r'^> Task (:\S+)(?:\s+([A-Z][A-Z-]*(?:\s[A-Z-]+)*))?\s*$')
+
+
+def parse_gradle_line(line):
+    """A gradle output line -> ("task", name, outcome) / ("configure", project) /
+    ("download", url) (the wrapper fetching its distribution) / ("result", text) / None."""
+    line = line.split("\r")[-1].strip()
+    m = GRADLE_TASK_RE.match(line)
+    if m:
+        return ("task", m.group(1), m.group(2) or "")
+    m = re.match(r'^> Configure project (\S+)', line)
+    if m:
+        return ("configure", m.group(1))
+    m = re.match(r'^Downloading (https?://\S+)', line)
+    if m:
+        return ("download", m.group(1))
+    if re.match(r'^BUILD (SUCCESSFUL|FAILED)\b', line):
+        return ("result", line)
+    return None
+
+
 def run_steps(cmds, cwd, values, osname, label):
     """Run cfg build steps (shell). All output goes to the job log + launcher.log; a failed
-    step ends with its last 30 lines in the error."""
+    step ends with its last 30 lines in the error. Inside a server build (BuildProgress) the
+    gradle steps form its "gradle build" stage (progress by `> Task` lines against the
+    expected count) and the other steps its "build steps" stage."""
+    from .common import current_build
+    bp = current_build()
+    other = [c for c in cmds if not GRADLE_RE.search(fill(c, values, osname))]
+    n_other = 0
     for c in cmds:
         line = fill(c, values, osname)
+        gradle = bool(GRADLE_RE.search(line))
         log(f"{label}$ {line}")
+        if bp is not None:
+            if gradle:
+                bp.start("gradle", line[:120])
+            else:
+                bp.start("steps", line[:120])
+                if bp.current() == "steps":
+                    bp.set(n_other / max(len(other), 1), line[:120])
+                n_other += 1
         tail = collections.deque(maxlen=30)
+
+        def on_line(l, gradle=gradle):
+            l = l.split("\r")[-1]
+            tail.append(l)
+            if bp is None or not l.strip():
+                return False
+            g = parse_gradle_line(l) if gradle else None
+            if g and g[0] == "task":
+                bp.task(g[1], g[2])
+            elif g and g[0] == "download":
+                bp.set_detail("downloading Gradle: " + g[1].rsplit("/", 1)[-1])
+            elif g and g[0] == "configure":
+                bp.set_detail(f"configuring project {g[1]}")
+            elif not gradle or not bp.tasks:
+                bp.set_detail(l.strip()[:160])
+            return False                        # always logged as well
         try:
             rc = stream_run(line, label=f"[{label}]", shell=True, cwd=cwd, env=step_env(),
-                            on_line=lambda l: tail.append(l.split("\r")[-1]) and False)
+                            on_line=on_line)
         except BaseException:
-            if GRADLE_RE.search(line):
+            if gradle:
                 stop_gradle(cwd, osname)
             raise
         if rc:
-            if GRADLE_RE.search(line):
+            if gradle:
                 stop_gradle(cwd, osname)
             die(f"{label} step failed (exit {rc}): {line}\n--- last {len(tail)} lines ---\n"
                 + "\n".join(tail))
+        if bp is not None and not gradle and bp.current() == "steps":
+            bp.set(n_other / max(len(other), 1))
 
 
 def install_file(src, dst):

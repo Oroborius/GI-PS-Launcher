@@ -589,7 +589,7 @@ def serve(spec, pidf):
         if console:
             console.close()
         with wlock:
-            stop_proc(jp[0], b"stop\n")
+            stop_proc(jp[0], b"stop\n", grace=50)   # SB-08: let the shutdown hook finish saving
         if mongo is not None:
             stop_mongo(mongo, mport)
             try:
