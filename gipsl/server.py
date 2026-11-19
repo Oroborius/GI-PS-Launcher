@@ -564,10 +564,11 @@ def serve(spec, pidf):
             log(f"existing server: {cfgjson} used as it is")
         else:
             apply_server_config(cfgjson, mport, config_set)
-        log(f"server$ {java} -jar {jar}   (in {sdir}; stop: Ctrl+C / run-server --stop)")
+        jargs = ["-debugall"] if os.environ.get("GIPSL_SERVER_DEBUG") else []   # verbose server log
+        log(f"server$ {java} -jar {jar} {' '.join(jargs)}  (in {sdir}; stop: Ctrl+C / run-server --stop)")
         # stdin is a pipe we keep open and never close: the LunaGC console spams "EOF
         # detected" when its stdin hits EOF (e.g. /dev/null or a closed terminal)
-        jp[0] = popen_hidden([java, "-jar", jar], cwd=sdir, stdin=subprocess.PIPE,
+        jp[0] = popen_hidden([java, "-jar", jar, *jargs], cwd=sdir, stdin=subprocess.PIPE,
                                  **bg_flags())
         console = ConsoleServer(logs, write)
         if sys.stdin is not None and sys.stdin.isatty():

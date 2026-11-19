@@ -1,4 +1,4 @@
-# GI-PS-Launcher 3.2.0
+# GI-PS-Launcher 3.2.2
 
 Genshin Impact private-server launcher: downloads a clean game (official CDN or a mirror),
 verifies it, patches the client **on launch** from a *patch source*, and connects it to any server
@@ -7,6 +7,72 @@ address. Hosting a server on the same computer is optional and handled separatel
 Stdlib Python 3.13+ (tkinter for the GUI; Pillow optional for the background art). Run from
 source with `python3 gi-ps-launcher.py` (GUI, or a text wizard without a display), or use the
 Windows `.exe` / Linux AppImage builds from `build/`.
+
+## Updating, step by step
+
+There are three separate things that can need an update. Do them in this order; skip the ones
+that have nothing new.
+
+| What | Where the new version comes from | How you notice |
+|---|---|---|
+| **The launcher** itself | [Releases](https://git.wyrd.games/oroborius/GI-PS-Launcher/releases) | a newer tag than the version in the window title |
+| **The patch** (client patch + server fixes) | the patch source's git repo | the patch repo has new commits (or you were told so) |
+| **The local server** (only if you host one) | rebuilt from the updated patch source | after every patch update that touches the server |
+
+Your game install, settings, saved server addresses, the server's `config.json` and the
+server's **database (your save)** are kept through all of these steps.
+
+**1. Update the launcher** (only when there is a new release)
+
+1. Close the launcher.
+2. Download the new file from the newest release: `gi-ps-launcher.exe` (Windows) or
+   `GI-PS-Launcher-x86_64.AppImage` (Linux, then `chmod +x` it).
+3. Replace the old file with it (or just run the new one). Settings live outside the program
+   file, so nothing else needs to move.
+
+**2. Update the patch**
+
+1. Close the game.
+2. Open the **Patches** tab.
+3. Click the patch source in the list (e.g. `lunagc-renewed-prolinux`).
+4. Under **For game version**, pick the game install you play on (e.g. `7.0.0`).
+5. Click **Update**. The launcher fetches the newest commit, shows the plan and asks you to
+   confirm it.
+6. Wait until the job finishes (status bar). The *commit* column now shows the new commit.
+
+The client patch is applied on the next **Launch**, so the game itself needs no extra step.
+
+**3. Rebuild the local server** (only if you host one that was *built* from this patch source)
+
+1. Open the **Local server** tab, select the server and click **Stop**. Wait until it shows
+   stopped (it saves first; this can take up to a minute).
+2. Go back to the **Patches** tab, keep the same patch source selected, and click
+   **Build local server**. The same server is rebuilt in place.
+3. Watch the progress bar (Local server tab / status bar). A build takes a few minutes, mostly
+   gradle.
+4. When it says *ready*, click **Start** on the Local server tab (or just **Launch** on the
+   Play tab, which offers to start it).
+5. Wait for the server log to show `Done! For help, type "help"` before logging in. If you are
+   early, the server turns the login away and you just try again a few seconds later.
+
+A server you added with *Add existing server…* is never rebuilt by the launcher. Update that one
+the way you set it up.
+
+**If something goes wrong:** Settings → **Save diagnostics…** and send the zip (see *Reporting a
+problem* below).
+
+## Maintaining and updating the server: the bare minimum
+
+For a server built from a patch source. Each time the patch repo has news:
+
+1. Close the game.
+2. **Local server** tab → select the server → **Stop**.
+3. **Patches** tab → select the patch source → pick your game version → **Update** → confirm.
+4. **Patches** tab → **Build local server** → wait for *ready*.
+5. **Local server** tab → **Start** → wait for `Done!` in the log → play.
+
+Your save and `config.json` are kept. Day to day you only need **Start** and **Stop**. Always
+stop the server with **Stop** (not by killing it), so it can finish saving.
 
 ## The model: patches and servers are separate
 
@@ -295,6 +361,9 @@ Settings: `$GIPSL_CONFIG_DIR`, portable `<app>/config`, `%APPDATA%\gi-ps-launche
 `~/.config/gi-ps-launcher`. Data (library, patch sources, local servers, runners, prefixes,
 caches, logs): `$GIPSL_DATA_DIR`, portable `<app>/data`, `%LOCALAPPDATA%\gi-ps-launcher` or
 `~/.local/share/gi-ps-launcher`.
+
+Verbose server log: start the local server with `GIPSL_SERVER_DEBUG=1` set (it adds `-debugall`;
+every packet, spawn and death is logged — large logs, for bug hunting only).
 
 ## Tests
 
