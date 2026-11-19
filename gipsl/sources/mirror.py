@@ -33,9 +33,13 @@ def _remote_quote(path):
     return shlex.quote(path)
 
 
-def ssh_read(host, path, port):
-    """cat a small remote file over ssh; None if it does not exist."""
-    script = f"f={_remote_quote(path)}; [ -f \"$f\" ] || exit 3; cat -- \"$f\""
+def ssh_read(host, path, port, listing=False):
+    """cat a small remote file over ssh (or `ls -1` a directory with listing=True); None if it
+    does not exist."""
+    if listing:
+        script = f"d={_remote_quote(path)}; [ -d \"$d\" ] || exit 3; ls -1 -- \"$d\""
+    else:
+        script = f"f={_remote_quote(path)}; [ -f \"$f\" ] || exit 3; cat -- \"$f\""
     cmd = ["ssh"] + (["-p", str(port)] if port else []) + [host, script]
     try:
         r = run_hidden(cmd, capture_output=True)
@@ -133,6 +137,38 @@ def locate_asset_cfg(url, want_version):
     return m, parse_asset_cfg(text, m.where(ASSET_CFG))
 
 
+def _discover_version_folders(m):
+    """A mirror root without an index: look for X.Y.Z/ sub-folders in its HTTP directory listing
+    (or `ls` over SSH) and use every one that holds a valid asset cfg. Only plain version names
+    are followed (never arbitrary paths)."""
+    import re
+    names = []
+    try:
+        if m.ssh:
+            out = ssh_read(m.host, m.path.rstrip("/") + "/", m.port, listing=True) or ""
+            names = out.split()
+        else:
+            html = http_read(m.url) or ""
+            names = re.findall(r'href="(?:\./)?([^"/?#]+)/?"', html)
+    except (Exception, SystemExit):
+        return []
+    out = []
+    for n in sorted(set(x.strip("/") for x in names)):
+        if not VERSION_RE.match(n):
+            continue
+        sub = m.child(n)
+        text = sub.read(ASSET_CFG)
+        if text is None:
+            continue
+        c = parse_asset_cfg(text, sub.where(ASSET_CFG))
+        if c["version"] != n:
+            continue                    # folder name and cfg must agree
+        out.append({"version": n, "url": sub.where(), "languages": c["languages"],
+                    "total_size": c["total_size"], "content_hash": c.get("content_hash"),
+                    "modified": c.get("modified")})
+    return out
+
+
 def list_mirror_versions(url):
     """[{version, url, languages, total_size}] that a mirror URL offers: every entry of a
     root's gameassets-index.cfg, or the single version of a version-folder URL."""
@@ -145,8 +181,12 @@ def list_mirror_versions(url):
                 for e in parse_root_index(itext, m.where(INDEX_CFG))]
     text = m.read(ASSET_CFG)
     if text is None:
+        found = _discover_version_folders(m)
+        if found:
+            return found
         die(f"{m.where()} has neither {INDEX_CFG} (mirror root) nor {ASSET_CFG} (version "
-            f"folder) — not a mirror")
+            f"folder), and no version folders (X.Y.Z/ with an {ASSET_CFG}) were found in its "
+            f"listing — not a mirror")
     c = parse_asset_cfg(text, m.where(ASSET_CFG))
     return [{"version": c["version"], "url": m.where(), "languages": c["languages"],
              "total_size": c["total_size"], "content_hash": c.get("content_hash"),
