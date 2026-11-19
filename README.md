@@ -8,6 +8,9 @@ Stdlib Python 3.13+ (tkinter for the GUI; Pillow optional for the background art
 source with `python3 gi-ps-launcher.py` (GUI, or a text wizard without a display), or use the
 Windows `.exe` / Linux AppImage builds from `build/`.
 
+**Maintaining a patch source or a mirror?** See [docs/MAINTAINERS.md](docs/MAINTAINERS.md): the full `patcher.cfg`,
+`gameassets.cfg` and `gameassets-index.cfg` reference, examples, and a pre-release checklist.
+
 ## Updating, step by step
 
 There are three separate things that can need an update. Do them in this order; skip the ones
