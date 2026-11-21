@@ -2,66 +2,73 @@
 
 Model (see also [[coop-tunnel-design]]): ONE host launcher + up to a few joiner launchers. No
 port-forwarding and no middle server — the two launchers hole-punch a direct UDP path using only
-public STUN (gipsl.nat). The host shares ONE reusable CODE; each joiner pastes it.
+public STUN (gipsl.nat).
 
-This module is the session layer only:
-  - encode_code()/decode_code(): the shareable passcode <-> {host ip:port, secret}.
-  - HostEndpoint: reuses the host's STUN-discovered socket, answers PUNCH from joiners, tracks each
-    joiner session, keeps the NAT mapping alive.
-  - JoinerEndpoint: decodes a code, hole-punches to the host, keeps its session alive.
-  - Session: a live peer link with ordered-unreliable datagram send/recv (the traffic bridge on top
-    passes game UDP straight through and runs its own tiny reliability for the dispatch TCP stream).
+BIDIRECTIONAL punch (required on real home routers): a one-sided punch (joiner -> host only) needs
+the HOST to be full-cone (endpoint-independent FILTERING), which most home routers are NOT, so the
+joiner's unsolicited packet is dropped. Instead BOTH sides punch at each other: each STUN-discovers
+its own public mapping and shares a CODE; the host enters each joiner's code so it also punches
+toward that joiner, opening its own filter. Then the joiner's punch gets in and the session forms.
+"Simultaneous" only means both are punching during an overlapping window — the 0.25s retransmit loop
+absorbs human timing slack (a joiner punches continuously from the moment it has the host code).
 
-Hole-punch only traverses CONE NAT (nat.classify_nat() warns a symmetric/CGNAT peer up front); there
-is no relay fallback by design. Standalone loopback self-test:
+A full-cone host (or one that opened a port via UPnP) still works with no joiner code — the joiner's
+punch reaches it directly; add_joiner() is then a no-op speed-up. Only SYMMETRIC/CGNAT peers can't be
+traversed (per-destination port changes break the prediction); nat.classify_nat() warns them.
+
+Codes carry a type byte: a HOST code (the reusable one the host shares) and a JOIN code (what a
+joiner hands back). Standalone loopback self-test:
     python3 -m gipsl.tunnel selftest
 """
 import asyncio, base64, os, socket, struct, time, sys
 from . import nat
 
-VERSION = 1
+VERSION = 2
 SECRET_LEN = 6
+KIND_HOST = 0        # code the host shares (reusable)
+KIND_JOIN = 1        # code a joiner hands back to the host
 
 # wire types (1 byte)
-T_PUNCH = 0x01       # joiner -> host: hello + secret
-T_PUNCH_ACK = 0x02   # host -> joiner: accepted (+ assigned session id)
-T_KEEPALIVE = 0x03   # both ways: hold the NAT mapping open
-T_DATA = 0x10        # either way: opaque payload for the bridge layer above
-T_BYE = 0x1F         # graceful close
+T_PUNCH = 0x10       # either way: hello + secret (opens this side's filter; gated by the secret)
+T_PUNCH_ACK = 0x11   # host -> joiner: accepted (+ assigned session id)
+T_KEEPALIVE = 0x12   # both ways: hold the NAT mapping open
+T_DATA = 0x20        # either way: opaque payload for the bridge layer above
+T_BYE = 0x2F         # graceful close
 
-KEEPALIVE_S = 15.0        # how often to ping to hold the mapping
-PUNCH_INTERVAL_S = 0.25   # joiner retransmit cadence while punching
-PUNCH_TIMEOUT_S = 20.0    # give up punching after this
+KEEPALIVE_S = 15.0        # ping cadence to hold a live session's mapping
+MAP_REFRESH_S = 15.0      # host: refresh its own public mapping while waiting for joiners
+PUNCH_INTERVAL_S = 0.25   # punch retransmit cadence
+JOIN_PUNCH_TIMEOUT_S = 600.0   # joiner keeps punching this long (minutes; a human relays the code)
+HOST_PUNCH_TIMEOUT_S = 300.0   # host punches a given joiner addr up to this long
 
 
 # ---------------------------------------------------------------- code format
-def encode_code(ip, port, secret=None):
-    """Pack {host public ip:port, secret} into a short dash-grouped passcode.
+def encode_code(ip, port, secret=None, kind=KIND_HOST):
+    """Pack {kind, ip:port, secret} into a short dash-grouped passcode. Returns (code, secret).
 
-    secret: 6 random bytes if None. Layout: ver(1) ip(4) port(2) secret(6) = 13 bytes, base32 ->
-    ~21 chars, grouped in 4s. Returns (code, secret).
+    Layout: ver(1) kind(1) ip(4) port(2) secret(6) = 14 bytes, base32 -> grouped in 4s.
     """
     secret = secret or os.urandom(SECRET_LEN)
-    raw = struct.pack(">B4sH", VERSION, socket.inet_aton(ip), port) + secret
+    raw = struct.pack(">BB4sH", VERSION, kind, socket.inet_aton(ip), port) + secret
     b32 = base64.b32encode(raw).decode("ascii").rstrip("=")
     code = "-".join(b32[i:i + 4] for i in range(0, len(b32), 4))
     return code, secret
 
 
 def decode_code(code):
-    """Parse a passcode -> (ip, port, secret). Raises ValueError on a malformed/old-version code."""
+    """Parse a passcode -> (kind, ip, port, secret). Raises ValueError on a malformed/old code."""
     b32 = code.strip().upper().replace("-", "").replace(" ", "")
     pad = (-len(b32)) % 8
     try:
         raw = base64.b32decode(b32 + "=" * pad)
-    except (ValueError, Exception) as e:
+    except Exception as e:
         raise ValueError(f"not a valid code: {e}")
-    if len(raw) != 7 + SECRET_LEN:
+    if len(raw) != 8 + SECRET_LEN:
         raise ValueError("code has the wrong length")
-    ver, ip4, port = struct.unpack(">B4sH", raw[:7])
+    ver, kind, ip4, port = struct.unpack(">BB4sH", raw[:8])
     if ver != VERSION:
         raise ValueError(f"code is version {ver}, this launcher speaks {VERSION}")
-    return socket.inet_ntoa(ip4), port, raw[7:]
+    return kind, socket.inet_ntoa(ip4), port, raw[8:]
 
 
 def _frame(t, body=b""):
@@ -114,16 +121,21 @@ class _Proto(asyncio.DatagramProtocol):
 
 class HostEndpoint:
     """Host side: answer joiners punching in, one Session each. Reuses the STUN socket so the code's
-    ip:port is exactly the mapping joiners reach."""
-    def __init__(self, secret, sock=None):
+    ip:port is exactly the mapping joiners reach. For restricted-NAT hosts, add_joiner(join_code)
+    punches toward that joiner so the joiner's punch is let back in."""
+    def __init__(self, secret, sock, ip, port):
         self.secret = secret
         self._sock = sock
+        self.ip, self.port = ip, port
         self._transport = None
         self.sessions = {}          # sid -> Session
         self._by_peer = {}          # (ip,port) -> Session
         self._next_sid = 1
         self.on_session = None      # callback(Session) when a joiner connects
+        self._tasks = set()         # background punch tasks (per added joiner)
         self._ka_task = None
+        self._loop = None
+        self._stun_addr = None      # resolved STUN server for mapping refresh
 
     @classmethod
     async def start(cls, loop=None):
@@ -132,11 +144,46 @@ class HostEndpoint:
         sock, ip, port = await loop.run_in_executor(None, nat.discover)
         sock.setblocking(False)
         secret = os.urandom(SECRET_LEN)
-        self = cls(secret, sock)
+        self = cls(secret, sock, ip, port)
+        self._loop = loop
         await loop.create_datagram_endpoint(lambda: _Proto(self), sock=sock)
+        try:
+            self._stun_addr = (socket.gethostbyname(nat.DEFAULT_STUN[0][0]), nat.DEFAULT_STUN[0][1])
+        except OSError:
+            self._stun_addr = None
         self._ka_task = loop.create_task(self._keepalive())
-        code, _ = encode_code(ip, port, secret)
+        code, _ = encode_code(ip, port, secret, KIND_HOST)
         return self, code
+
+    @property
+    def code(self):
+        c, _ = encode_code(self.ip, self.port, self.secret, KIND_HOST)
+        return c
+
+    def add_joiner(self, join_code):
+        """Register a joiner by its JOIN code and punch toward it so its punch is let back in.
+        Returns the joiner's (ip, port). Raises ValueError on a bad code / wrong session."""
+        kind, jip, jport, jsecret = decode_code(join_code)
+        if kind != KIND_JOIN:
+            raise ValueError("that looks like a HOST code, not a friend's join code")
+        if jsecret != self.secret:
+            raise ValueError("that join code is for a different host session")
+        peer = (jip, jport)
+        if peer not in self._by_peer and self._loop is not None:
+            t = self._loop.create_task(self._punch(peer))
+            self._tasks.add(t)
+            t.add_done_callback(self._tasks.discard)
+        return peer
+
+    async def _punch(self, peer):
+        """Fire T_PUNCH at a joiner until a session with it exists (or we time out)."""
+        deadline = time.monotonic() + HOST_PUNCH_TIMEOUT_S
+        while time.monotonic() < deadline and peer not in self._by_peer:
+            try:
+                self._transport.sendto(_frame(T_PUNCH, self.secret), peer)
+            except OSError:
+                pass
+            await asyncio.sleep(PUNCH_INTERVAL_S)
 
     def _on_packet(self, data, addr):
         if not data:
@@ -144,7 +191,7 @@ class HostEndpoint:
         t = data[0]
         if t == T_PUNCH:
             if data[1:1 + SECRET_LEN] != self.secret:
-                return                       # wrong code — ignore
+                return                       # wrong code — ignore (also harmlessly drops STUN echoes)
             sess = self._by_peer.get(addr)
             if sess is None:
                 sid = self._next_sid
@@ -170,7 +217,10 @@ class HostEndpoint:
                 self.sessions.pop(s.sid, None)
 
     async def _keepalive(self):
+        """Ping live sessions, and while idle keep the host's own public mapping from expiring by
+        sending a STUN binding request on the tunnel socket (its response is ignored above)."""
         try:
+            last_refresh = 0.0
             while True:
                 await asyncio.sleep(KEEPALIVE_S)
                 now = time.monotonic()
@@ -184,12 +234,22 @@ class HostEndpoint:
                         self._transport.sendto(_frame(T_KEEPALIVE), addr)
                     except OSError:
                         pass
+                if self._stun_addr and (now - last_refresh) >= MAP_REFRESH_S:
+                    last_refresh = now
+                    try:                       # refresh our own mapping (hold the NAT port open)
+                        tid = os.urandom(12)
+                        req = struct.pack(">HHI", nat.BINDING_REQUEST, 0, nat.COOKIE) + tid
+                        self._transport.sendto(req, self._stun_addr)
+                    except OSError:
+                        pass
         except asyncio.CancelledError:
             pass
 
     def close(self):
         if self._ka_task:
             self._ka_task.cancel()
+        for t in list(self._tasks):
+            t.cancel()
         for s in list(self.sessions.values()):
             s.close()
         if self._transport:
@@ -197,42 +257,46 @@ class HostEndpoint:
 
 
 class JoinerEndpoint:
-    """Joiner side: hole-punch to the host from the code, hold one Session open."""
-    def __init__(self, ip, port, secret):
-        self.host = (ip, port)
+    """Joiner side: STUN-discover its own mapping (so the host can punch back), punch the host
+    continuously, hold one Session. Non-blocking: start() returns at once with the join code; the
+    session appears later via on_connected()."""
+    def __init__(self, host, secret, sock, ip, port):
+        self.host = host            # (ip, port) of the host
         self.secret = secret
+        self._sock = sock
+        self.ip, self.port = ip, port
         self._transport = None
         self.session = None
-        self._acked = None
+        self.on_connected = None    # callback(Session) once the host ACKs
+        self._punch_task = None
         self._ka_task = None
+        self._loop = None
 
     @classmethod
-    async def connect(cls, code, loop=None):
-        """Decode `code`, punch to the host, return a connected JoinerEndpoint. Raises TimeoutError
-        if the host never answers (likely: host offline, or a symmetric-NAT peer)."""
+    async def start(cls, host_code, loop=None):
+        """Decode a HOST code, STUN-discover our own mapping, begin punching. Returns
+        (JoinerEndpoint, join_code). Hand join_code to the host; on_connected fires when linked."""
         loop = loop or asyncio.get_event_loop()
-        ip, port, secret = decode_code(code)
-        self = cls(ip, port, secret)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        kind, ip, port, secret = decode_code(host_code)
+        if kind != KIND_HOST:
+            raise ValueError("that code is a join code, not a host's code")
+        sock, myip, myport = await loop.run_in_executor(None, nat.discover)
         sock.setblocking(False)
-        sock.bind(("", 0))
+        self = cls((ip, port), secret, sock, myip, myport)
+        self._loop = loop
         await loop.create_datagram_endpoint(lambda: _Proto(self), sock=sock)
-        self._acked = loop.create_future()
-        deadline = time.monotonic() + PUNCH_TIMEOUT_S
-        while not self._acked.done():
-            if time.monotonic() > deadline:
-                self.close()
-                raise TimeoutError("host did not answer (offline, or a NAT the punch can't cross)")
+        self._punch_task = loop.create_task(self._punch())
+        join_code, _ = encode_code(myip, myport, secret, KIND_JOIN)
+        return self, join_code
+
+    async def _punch(self):
+        deadline = time.monotonic() + JOIN_PUNCH_TIMEOUT_S
+        while self.session is None and time.monotonic() < deadline:
             try:
-                self._transport.sendto(_frame(T_PUNCH, secret), self.host)
+                self._transport.sendto(_frame(T_PUNCH, self.secret), self.host)
             except OSError:
                 pass
-            try:
-                await asyncio.wait_for(asyncio.shield(self._acked), PUNCH_INTERVAL_S)
-            except asyncio.TimeoutError:
-                pass
-        self._ka_task = loop.create_task(self._keepalive())
-        return self
+            await asyncio.sleep(PUNCH_INTERVAL_S)
 
     def _on_packet(self, data, addr):
         if not data:
@@ -242,8 +306,14 @@ class JoinerEndpoint:
             if self.session is None:
                 sid = struct.unpack(">H", data[1:3])[0] if len(data) >= 3 else 0
                 self.session = Session(self._transport, self.host, self.secret, sid)
-            if self._acked and not self._acked.done():
-                self._acked.set_result(True)
+                if self._ka_task is None and self._loop is not None:
+                    self._ka_task = self._loop.create_task(self._keepalive())
+                if self.on_connected:
+                    self.on_connected(self.session)
+        elif t == T_PUNCH:
+            # host punching back; we're already punching, so just note liveness
+            if self.session:
+                self.session.last_rx = time.monotonic()
         elif t == T_KEEPALIVE:
             if self.session:
                 self.session.last_rx = time.monotonic()
@@ -266,6 +336,8 @@ class JoinerEndpoint:
             pass
 
     def close(self):
+        if self._punch_task:
+            self._punch_task.cancel()
         if self._ka_task:
             self._ka_task.cancel()
         if self.session:
@@ -283,17 +355,20 @@ async def _selftest():
     got = {}
     def on_sess(s):
         got["host_sess"] = s
-        s.on_data = lambda p: (s.send(b"echo:" + p))   # host echoes back
+        s.on_data = lambda p: s.send(b"echo:" + p)      # host echoes back
     host.on_session = on_sess
-    # joiner must reach the host's mapping; on loopback the STUN ext ip is public, so redirect to 127.
-    ip, port, secret = decode_code(code)
-    loopcode, _ = encode_code("127.0.0.1", port, secret)
-    joiner = await JoinerEndpoint.connect(loopcode)
-    print("joiner session id:", joiner.session.sid)
+    # joiner must reach the host's mapping; on loopback the STUN ext ip is public, so rewrite to 127.
+    kind, ip, port, secret = decode_code(code)
+    loopcode, _ = encode_code("127.0.0.1", port, secret, KIND_HOST)
+    joiner, joincode = await JoinerEndpoint.start(loopcode)
+    print("join code:", joincode)
+    # restricted-NAT emulation isn't possible on loopback; just confirm the data plane links.
     fut = asyncio.get_event_loop().create_future()
-    joiner.session.on_data = lambda p: fut.set_result(p)
-    joiner.session.send(b"hello")
-    reply = await asyncio.wait_for(fut, 3.0)
+    def on_conn(sess):
+        sess.on_data = lambda p: (not fut.done()) and fut.set_result(p)
+        sess.send(b"hello")
+    joiner.on_connected = on_conn
+    reply = await asyncio.wait_for(fut, 5.0)
     print("joiner received:", reply)
     ok = reply == b"echo:hello"
     joiner.close(); host.close()

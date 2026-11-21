@@ -72,6 +72,11 @@ class HostRunner:
         mux.on_dgram = relay.send
         self.muxes[sess.sid] = (mux, relay)
 
+    def add_joiner(self, join_code):
+        """Register a friend's JOIN code so the host punches toward them (opens its own filter).
+        Returns the joiner's (ip, port). Raises ValueError on a bad/foreign code."""
+        return self.endpoint.add_joiner(join_code)
+
     def close(self):
         for mux, relay in self.muxes.values():
             if relay.transport:
@@ -102,7 +107,8 @@ class _JoinerGame(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         self.client = addr
-        self.mux.send_dgram(data)          # client -> host
+        if self.mux:
+            self.mux.send_dgram(data)      # client -> host (dropped until the session connects)
 
     def deliver(self, data):
         if self.transport and self.client:
@@ -110,11 +116,12 @@ class _JoinerGame(asyncio.DatagramProtocol):
 
 
 class JoinerRunner:
-    def __init__(self, endpoint, mux, server, game):
+    def __init__(self, endpoint, join_code, server, game):
         self.endpoint = endpoint
-        self.mux = mux
-        self.server = server      # asyncio TCP server (local dispatch listener)
-        self.game = game          # _JoinerGame
+        self.join_code = join_code    # hand this to the host
+        self.server = server          # asyncio TCP server (local dispatch listener)
+        self.game = game              # _JoinerGame
+        self.mux = None               # set once the session connects
 
     def close(self):
         if self.server:
@@ -124,17 +131,38 @@ class JoinerRunner:
         self.endpoint.close()
 
 
-async def run_joiner(code, local_dispatch_port, local_game_port, loop=None):
-    """Join a host by code. Starts local listeners the patched client points at:
-    dispatch -> 127.0.0.1:local_dispatch_port (TCP), game -> 127.0.0.1:local_game_port (UDP).
-    Raises TimeoutError if the host can't be reached (offline / hostile NAT)."""
+async def run_joiner(host_code, local_dispatch_port, local_game_port, on_connected=None, loop=None):
+    """Join a host by its HOST code (bidirectional punch). Returns (JoinerRunner, join_code) at once
+    — hand join_code to the host; the local listeners (dispatch TCP, game UDP) come up immediately
+    and start forwarding once the session connects (on_connected fires then). Raises ValueError on a
+    malformed/wrong-kind code."""
     loop = loop or asyncio.get_event_loop()
-    endpoint = await tunnel.JoinerEndpoint.connect(code, loop)
-    sess = endpoint.session
-    mux = bridge.Mux(sess.send, loop)
-    sess.on_data = mux.on_frame
+    endpoint, join_code = await tunnel.JoinerEndpoint.start(host_code, loop)
+    game = _JoinerGame(None)          # mux attached on connect
+    await loop.create_datagram_endpoint(lambda: game, local_addr=("127.0.0.1", local_game_port))
+    runner = JoinerRunner(endpoint, join_code, None, game)
+
+    def _connected(sess):
+        mux = bridge.Mux(sess.send, loop)
+        sess.on_data = mux.on_frame
+        game.mux = mux
+        mux.on_dgram = game.deliver
+        runner.mux = mux
+        if on_connected:
+            on_connected()
+    endpoint.on_connected = _connected
 
     async def handle_client(reader, writer):
+        # the client only connects here after the user sees "connected" and presses Launch, but
+        # wait briefly for the session just in case.
+        for _ in range(300):
+            if runner.mux is not None:
+                break
+            await asyncio.sleep(0.1)
+        mux = runner.mux
+        if mux is None:
+            writer.close()
+            return
         stream = mux.open_stream(bridge.DST_DISPATCH)
         stream.on_data = lambda d: writer.write(d)
         stream.on_eof = lambda: writer.close()
@@ -148,11 +176,8 @@ async def run_joiner(code, local_dispatch_port, local_game_port, loop=None):
             pass
         stream.close()
 
-    server = await asyncio.start_server(handle_client, "127.0.0.1", local_dispatch_port)
-    game = _JoinerGame(mux)
-    await loop.create_datagram_endpoint(lambda: game, local_addr=("127.0.0.1", local_game_port))
-    mux.on_dgram = game.deliver
-    return JoinerRunner(endpoint, mux, server, game)
+    runner.server = await asyncio.start_server(handle_client, "127.0.0.1", local_dispatch_port)
+    return runner, join_code
 
 
 class TunnelService:
@@ -164,7 +189,9 @@ class TunnelService:
         self._thread = threading.Thread(target=self._run, name="coop-tunnel", daemon=True)
         self._started = threading.Event()
         self._runner = None          # HostRunner or JoinerRunner
-        self.code = None
+        self.host_code = None
+        self.join_code = None
+        self._connected = threading.Event()
 
     def _run(self):
         asyncio.set_event_loop(self.loop)
@@ -180,26 +207,40 @@ class TunnelService:
             self._started.wait(3)
 
     def host(self, dispatch_port=8088, game_port=22101, timeout=20):
-        """Begin hosting; returns the shareable code. Raises on failure (e.g. no STUN reachable)."""
+        """Begin hosting; returns the shareable HOST code. Raises on failure (e.g. no STUN)."""
         self.start()
         fut = asyncio.run_coroutine_threadsafe(
             run_host(dispatch_port, game_port, self.loop), self.loop)
-        self._runner, self.code = fut.result(timeout)
-        return self.code
+        self._runner, self.host_code = fut.result(timeout)
+        return self.host_code
 
-    def join(self, code, local_dispatch_port, local_game_port, timeout=25):
-        """Join a host by code; local listeners come up. Raises TimeoutError if unreachable."""
+    def add_joiner(self, join_code, timeout=10):
+        """Host side: register a friend's JOIN code. Returns their (ip, port); raises on a bad code."""
+        async def _add():
+            return self._runner.add_joiner(join_code)
+        fut = asyncio.run_coroutine_threadsafe(_add(), self.loop)
+        return fut.result(timeout)
+
+    def join(self, host_code, local_dispatch_port, local_game_port, timeout=25):
+        """Join by HOST code. Returns the JOIN code to hand back to the host; connection happens
+        later (poll is_connected()). Raises on a malformed/wrong-kind code."""
         self.start()
+        self._connected.clear()
         fut = asyncio.run_coroutine_threadsafe(
-            run_joiner(code, local_dispatch_port, local_game_port, self.loop), self.loop)
-        self._runner = fut.result(timeout)
-        return True
+            run_joiner(host_code, local_dispatch_port, local_game_port, self._connected.set, self.loop),
+            self.loop)
+        self._runner, self.join_code = fut.result(timeout)
+        return self.join_code
+
+    def is_connected(self):
+        return self._connected.is_set()
 
     def is_active(self):
         return self._runner is not None
 
     def stop(self):
-        r, self._runner, self.code = self._runner, None, None
+        r, self._runner, self.host_code, self.join_code = self._runner, None, None, None
+        self._connected.clear()
         if r is not None:
             self.loop.call_soon_threadsafe(r.close)
 
@@ -232,9 +273,15 @@ async def _selftest():
     await loop.create_datagram_endpoint(GEcho, local_addr=("127.0.0.1", 18101))
 
     host, code = await run_host(dispatch_port=18088, game_port=18101, loop=loop)
-    ip, port, secret = tunnel.decode_code(code)
-    loopcode, _ = tunnel.encode_code("127.0.0.1", port, secret)
-    joiner = await run_joiner(loopcode, 19088, 19101, loop=loop)
+    kind, ip, port, secret = tunnel.decode_code(code)
+    loopcode, _ = tunnel.encode_code("127.0.0.1", port, secret, tunnel.KIND_HOST)
+    connected = loop.create_future()
+    joiner, joincode = await run_joiner(
+        loopcode, 19088, 19101,
+        on_connected=lambda: (not connected.done()) and connected.set_result(True), loop=loop)
+    # On loopback the host receives the joiner's punch directly (no NAT filtering), so no add_joiner
+    # is needed; just wait for the session to establish.
+    await asyncio.wait_for(connected, 5.0)
     await asyncio.sleep(0.2)
 
     # client: dispatch TCP through the tunnel
@@ -272,17 +319,24 @@ async def _selftest():
 def _servicetest():
     """Two TunnelService instances (host + joiner) on loopback: host hands out a code, joiner connects
     through its own thread/loop. Validates the asyncio-in-thread bridge the GUI uses."""
+    import time
     hostsvc = TunnelService()
     code = hostsvc.host(dispatch_port=18088, game_port=18101)
     print("host code:", code)
-    ip, port, secret = tunnel.decode_code(code)
-    loopcode, _ = tunnel.encode_code("127.0.0.1", port, secret)
+    kind, ip, port, secret = tunnel.decode_code(code)
+    loopcode, _ = tunnel.encode_code("127.0.0.1", port, secret, tunnel.KIND_HOST)
     joinsvc = TunnelService()
     ok = False
     try:
-        joinsvc.join(loopcode, 19088, 19101, timeout=15)
-        ok = joinsvc.is_active() and hostsvc.is_active()
-        print("joiner connected; host active=", hostsvc.is_active())
+        joincode = joinsvc.join(loopcode, 19088, 19101, timeout=15)
+        print("join code:", joincode)
+        # loopback: host gets the joiner's punch directly; just wait for the session.
+        for _ in range(50):
+            if joinsvc.is_connected():
+                break
+            time.sleep(0.1)
+        ok = joinsvc.is_connected() and hostsvc.is_active()
+        print("joiner connected=", joinsvc.is_connected(), "host active=", hostsvc.is_active())
     except Exception as e:
         print("join failed:", e)
     joinsvc.shutdown()
