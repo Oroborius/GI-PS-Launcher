@@ -308,6 +308,55 @@ class Controller:
             return bool(localservers.build_server(self.st, pid))
         return ok
 
+    def update_all(self):
+        """Pull the latest for every installed patch source and rebuild each paired built
+        server IN PLACE (its database/save is kept, never recreated). Logs progress and
+        returns [(pid, outcome)]. Backs the launcher's Update button and the CLI `update`."""
+        from . import profiles
+        games = self.installed()
+        built_by_source = {}
+        for sid, rec in self.st.servers().items():
+            if rec.get("kind") == "built" and rec.get("source"):
+                built_by_source.setdefault(rec["source"], sid)
+        results = []
+        for pid, rec in sorted(self.st.patch_sources().items()):
+            if rec.get("status") != "installed":
+                continue
+            # pick a compatible installed game version (fall back to the first installed)
+            ver = None
+            for e in games:
+                try:
+                    ok, _why = profiles.rec_compat(rec, e["path"], e["version"])
+                except Exception:
+                    ok = True
+                if ok:
+                    ver = e["version"]
+                    break
+            if ver is None and games:
+                ver = games[0]["version"]
+            if ver is None:
+                results.append((pid, "skipped - no game version installed"))
+                common.log(f"update: {pid}: skipped (no game version installed)")
+                continue
+            sid = built_by_source.get(pid)
+            common.log(f"update: {pid}: pulling latest from repo"
+                       + (" + rebuilding server in place (save kept)" if sid is not None else ""))
+            try:
+                ok = self.patch_install(pid, ver, update=True, host_server=sid is not None)
+                outcome = ("updated + server rebuilt in place (save kept)" if sid is not None
+                           else "patch updated") if ok else "update failed"
+            except common.LauncherError as ex:
+                msg = str(ex)
+                if sid is not None and "running" in msg.lower():
+                    msg = "server is running - stop it first, then Update"
+                outcome = f"failed: {msg}"
+            results.append((pid, outcome))
+            common.log(f"update: {pid}: {outcome}")
+        if not results:
+            results.append(("(none)", "no patch installed yet - add one in the Patches tab"))
+            common.log("update: nothing installed to update yet")
+        return results
+
     def patch_remove(self, pid):
         from . import library, profiles
         profiles.remove_source(self.st, pid, library.all_game_dirs(self.st))

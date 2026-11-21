@@ -113,11 +113,13 @@ class App:
         from .tab_library import LibraryTab
         from .tab_patches import PatchesTab
         from .tab_localserver import LocalServerTab
+        from .tab_coop import CoopTab
         from .tab_settings import SettingsTab
         self.tabs = {}
         for key, cls, title in (("play", PlayTab, "Play"), ("library", LibraryTab, "Game library"),
                                 ("patches", PatchesTab, "Patches"),
                                 ("local", LocalServerTab, "Local server"),
+                                ("coop", CoopTab, "Co-op"),
                                 ("settings", SettingsTab, "Settings")):
             t = cls(self, self.nb)
             self.nb.add(t.frame, text=title)
@@ -127,6 +129,19 @@ class App:
             self.nb.enable_traversal()          # Ctrl+Tab / Ctrl+Shift+Tab switch tabs
         except (tk.TclError, AttributeError):
             pass
+        # Right-aligned "Update" control that rides in the tab strip (looks like a tab, sits far
+        # right). Pulls the latest patches from the repo and rebuilds hosted servers in place.
+        try:
+            ttk.Style(root).configure("Tabish.TButton", padding=(12, 4), relief="raised")
+            self.update_btn = ttk.Button(self.nb, text="↻ Update", style="Tabish.TButton",
+                                         command=self.do_update, takefocus=0)
+            self.update_btn.place(relx=1.0, y=0, anchor="ne", x=-1)
+            self.update_btn.lift()                      # above the tab page / background art
+            # keep it pinned top-right if the window resizes
+            self.nb.bind("<Configure>",
+                         lambda e: self.update_btn.place(relx=1.0, y=0, anchor="ne", x=-1), add="+")
+        except tk.TclError:
+            self.update_btn = None
         self.refresh_all()
         self.place_window()
         self.load_background()
@@ -302,6 +317,24 @@ class App:
 
     def busy(self, name_prefix=""):
         return any(j.running and j.name.startswith(name_prefix) for j, _ in self.jobs)
+
+    def do_update(self):
+        """Update button: pull the latest patches from the repo and rebuild hosted servers in
+        place (the database/save is kept). Runs as a normal job; outcomes stream to the log."""
+        if not self.confirm("Update",
+                            "Pull the latest patches from the repo and rebuild any local server "
+                            "you host?\n\nYour save/database is kept - servers are rebuilt in "
+                            "place, never recreated."):
+            return
+        def done(j):
+            self.refresh_all()
+            if getattr(j, "ok", True):
+                res = getattr(j, "result", None)
+                if isinstance(res, list):
+                    self.info("Update", "\n".join(f"{p}: {o}" for p, o in res))
+                else:
+                    self.info("Update", "Update finished - see the job log for details.")
+        self.start_job("update", self.c.update_all, locks=("update",), on_done=done)
 
     def cancel_jobs(self):
         for j, _ in self.jobs:
