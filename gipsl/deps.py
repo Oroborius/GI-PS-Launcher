@@ -17,6 +17,10 @@ from .common import (check_cancel, confirm, ctx, die, download, frozen, log, sha
                      stream_run)
 
 MONGO_VERSION = "8.0.4"
+GIT_LFS_VERSION = "3.8.1"
+# sha256 pinned from git-lfs's signed sha256sums.asc for v3.8.1 (verified against the release).
+_GIT_LFS_SHA = {"amd64": "5bb771c12b3dacc535e912d0270a010c209d4da2e63819c5918e3547c2defed9",
+                "arm64": "7e70990e339efab3e793affb919355b548c9a41c5b6bb52d90267bcb84ba4784"}
 PM_ORDER = ("pacman", "apt-get", "dnf", "zypper")
 
 
@@ -141,6 +145,10 @@ DEPS = {
            "pkgs": {"pacman": ["tk"], "apt-get": ["python3-tk"], "dnf": ["python3-tkinter"],
                     "zypper": ["python3-tk"]}, "info_only_frozen": True},
 }
+if os.name == "nt":                          # Windows has no package manager we can rely on, so
+    DEPS["git-lfs"]["portable"] = "git-lfs"  # offer a no-admin portable download (winget/page remain)
+
+
 def _lfs_ok():
     import subprocess
     if not shutil.which("git"):
@@ -224,7 +232,10 @@ def activate(data_dir):
     added = []
     for name in sorted(os.listdir(root)):
         for r, dirs, files in os.walk(os.path.join(root, name)):
-            if os.path.basename(r) == "bin" and any(f.split(".")[0] in ("java", "mongod") for f in files):
+            bindir = (os.path.basename(r) == "bin"
+                      and any(f.split(".")[0] in ("java", "mongod") for f in files))
+            lfsdir = "git-lfs.exe" in files or "git-lfs" in files   # portable git-lfs (no bin/ dir)
+            if bindir or lfsdir:
                 added.append(r)
                 dirs[:] = []
     path = os.environ.get("PATH", "").split(os.pathsep)
@@ -272,9 +283,20 @@ def resolve_mongodb():
     return url, m.group(1).lower(), name
 
 
+def resolve_git_lfs():
+    """(url, sha256, filename) of the official standalone Git LFS for Windows — a no-admin .zip from
+    the git-lfs GitHub release. The sha256 is pinned from that release's signed sha256sums.asc, so no
+    GitHub API call (or its rate limit / User-Agent rules) is needed."""
+    a = "arm64" if _arch() == "aarch64" else "amd64"
+    name = f"git-lfs-windows-{a}-v{GIT_LFS_VERSION}.zip"
+    url = f"https://github.com/git-lfs/git-lfs/releases/download/v{GIT_LFS_VERSION}/{name}"
+    return url, _GIT_LFS_SHA[a], name
+
+
 RESOLVERS = {"java": lambda java: resolve_java(java or 21),
              "jdk": lambda java: resolve_java(java or 21, "jdk"),
-             "mongodb": lambda java: resolve_mongodb()}
+             "mongodb": lambda java: resolve_mongodb(),
+             "git-lfs": lambda java: resolve_git_lfs()}
 
 
 def install_portable(kind, data_dir, java=None):
@@ -343,6 +365,31 @@ def hint(name, java=None):
     return note + (f"install with: {' '.join(cmd)}" if cmd else f"get it from {d.get('page', 'your distribution')}")
 
 
+def _refresh_windows_path():
+    """Pull PATH that a winget/MSI install just wrote to the registry into this running process, so a
+    freshly installed tool is found without relaunching the launcher (winget edits HKLM/HKCU, not our
+    environment). No-op off Windows and on any error."""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+        have = os.environ.get("PATH", "").split(os.pathsep)
+        for hive, sub in ((winreg.HKEY_LOCAL_MACHINE,
+                           r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                          (winreg.HKEY_CURRENT_USER, "Environment")):
+            try:
+                with winreg.OpenKey(hive, sub) as k:
+                    raw = winreg.QueryValueEx(k, "Path")[0]
+            except OSError:
+                continue
+            for p in os.path.expandvars(raw).split(os.pathsep):
+                if p and p not in have:
+                    have.append(p)
+        os.environ["PATH"] = os.pathsep.join(have)
+    except Exception as e:                   # never let a PATH refresh break an install flow
+        log(f"(could not refresh PATH from registry: {e})")
+
+
 def ensure(names, data_dir, java=None, yes=False, what="this step"):
     """Make sure every dependency in `names` is present, offering installs (each only after an
     explicit yes). Dies with a hint for anything still missing."""
@@ -377,6 +424,7 @@ def ensure(names, data_dir, java=None, yes=False, what="this step"):
                 rc = stream_run(payload)
                 if rc:
                     log(f"WARNING: the install command failed (exit {rc})")
+                _refresh_windows_path()   # winget/MSI write PATH to the registry, not our process
             if is_ok(name, java)[0]:
                 log(f"{name}: OK ({is_ok(name, java)[1]})")
                 break
