@@ -321,10 +321,10 @@ class App:
     def do_update(self):
         """Update button: pull the latest patches from the repo and rebuild hosted servers in
         place (the database/save is kept). Runs as a normal job; outcomes stream to the log."""
-        if not self.confirm("Update",
-                            "Pull the latest patches from the repo and rebuild any local server "
-                            "you host?\n\nYour save/database is kept - servers are rebuilt in "
-                            "place, never recreated."):
+        if not self.ask("Update",
+                        "Pull the latest patches from the repo and rebuild any local server "
+                        "you host?\n\nYour save/database is kept - servers are rebuilt in "
+                        "place, never recreated."):
             return
         def done(j):
             self.refresh_all()
