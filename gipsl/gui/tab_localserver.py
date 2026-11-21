@@ -52,6 +52,9 @@ class LocalServerTab:
         ctl.columnconfigure(2, weight=1)
         ttk.Button(ctl, text="Start", command=self.start).grid(row=0, column=0)
         ttk.Button(ctl, text="Stop", command=self.stop).grid(row=0, column=1, padx=4)
+        self.quest = tk.BooleanVar(value=True)
+        ttk.Checkbutton(ctl, text="Quest Mode", variable=self.quest,
+                        command=self.toggle_quest).grid(row=0, column=2, sticky="w", padx=(12, 0))
         self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
         ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
                         command=self.toggle_filter).grid(row=0, column=3, sticky="e")
@@ -116,6 +119,8 @@ class LocalServerTab:
         if sid == self.pid and self.tail is not None:
             return
         self.pid = sid
+        if sid:
+            self.quest.set(self.c.server_questing(sid))
         self.log.clear()
         self.tail = self.c.server_log_tail(self.pid, self.hide.get()) if self.pid else None
         if self.tail:
@@ -128,6 +133,15 @@ class LocalServerTab:
         if self.tail:
             self.tail.hide_packets = self.hide.get()
             self.log.set_lines(self.tail.lines())
+
+    def toggle_quest(self):
+        if not self.pid:
+            self.quest.set(True)
+            self.state.set("Select a local server first to toggle Quest Mode.")
+            return
+        self.c.set_server_questing(self.pid, self.quest.get())
+        self.state.set(f"Quest Mode {'enabled' if self.quest.get() else 'disabled'} for this server — "
+                       f"restart it (Stop then Start) to apply.")
 
     def poll_status(self):
         if not self.pid:

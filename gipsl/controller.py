@@ -594,6 +594,20 @@ class Controller:
         self.st["server_log_filter"] = bool(hide)
         self.st.save()
 
+    def server_questing(self, sid):
+        """Current Quest Mode for a local server (default on — the ProLinux patcher.cfg enables it)."""
+        if not sid:
+            return True
+        q = self.st.get_server(sid).get("questing_enabled")
+        return True if q is None else bool(q)
+
+    def set_server_questing(self, sid, enabled):
+        """Toggle Quest Mode for a local server; applied on next (re)start (saved per server)."""
+        rec = self.st.get_server(sid)
+        rec["questing_enabled"] = bool(enabled)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: quest mode {'ON' if enabled else 'OFF'} (restart to apply)")
+
     # ---- settings
     def log_folder(self):
         from . import applog

@@ -539,13 +539,18 @@ def server_spec(settings, sid):
     rec = settings.get_server(sid)
     home = settings.server_home(sid)
     logs, mongo_dir = os.path.join(home, "logs"), os.path.join(home, "mongodb")
+    # Per-server Quest Mode override (toggled in the Local server tab). Appended last so it wins over
+    # the patch source's patcher.cfg default. None = leave the source/config.json default alone.
+    _q = rec.get("questing_enabled")
+    quest_cs = ([] if _q is None
+                else [(["server", "game", "gameOptions", "questing", "enabled"], bool(_q))])
     if rec.get("kind") == "built" and rec.get("status") == "not built":
         die(f"local server {sid!r} is not built yet (Local server tab: Build, or "
             f"`server build --from {rec.get('source') or 'SOURCE'}`)")
     if rec.get("kind") == "existing":
         return {"dir": rec["dir"], "artifact": rec["artifact"], "java": rec.get("java"),
                 "mongo_port": mongo_port_of(rec["dir"], rec.get("mongo_port") or 27017),
-                "config_set": [], "external": True, "logs": logs, "mongo_dir": mongo_dir,
+                "config_set": quest_cs, "external": True, "logs": logs, "mongo_dir": mongo_dir,
                 "mongo_dbpath": rec.get("mongo_dbpath"),
                 "mongo_new_db": bool(rec.get("mongo_new_db")),
                 "mongo_choice": "mongo_dbpath" in rec, "on_mongo_port": None}
@@ -565,7 +570,7 @@ def server_spec(settings, sid):
             config_set = latest
     return {"dir": server_dir(settings, sid), "artifact": rec["artifact"], "java": rec.get("java"),
             "mongo_port": rec.get("mongo_port") or 27017,
-            "config_set": [(p, v) for p, v in config_set],
+            "config_set": [(p, v) for p, v in config_set] + quest_cs,
             "logs": logs, "mongo_dir": mongo_dir, "on_mongo_port": on_port}
 
 
