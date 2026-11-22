@@ -176,7 +176,9 @@ class PlayTab:
     # ---- data
     def refresh(self):
         st = self.c.st
-        inst = self.c.installed()
+        # Only fully-downloaded installs are launchable; an interrupted download is surfaced in
+        # the Game library tab (with Resume), not offered here as if it were ready to play.
+        inst = [e for e in self.c.installed() if e.get("complete", True)]
         vals = [e["version"] for e in inst]
         self.ver_cb.configure(values=vals)
         self.ver_hint.show(not vals)
