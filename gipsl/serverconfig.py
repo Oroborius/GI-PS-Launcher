@@ -204,17 +204,23 @@ def compatible(profile_compat, target_compat):
     return True
 
 
-def export_profile(overrides, server_kind=None, game_version=None, name=None):
-    """Build a portable profile dict from the per-server overrides. Saved as a .gipsprofile JSON."""
-    return {"gipsprofile": SCHEMA,
+def export_profile(overrides, server_kind=None, game_version=None, name=None, banner_edits=None):
+    """Build a portable profile dict from the per-server config overrides and (optionally) the
+    per-server banner edits. Saved as a .gipsprofile JSON. banner_edits: {banner_id: {field: value}}
+    as recorded by the banner editor; carried verbatim so it can be re-applied on a compatible build."""
+    prof = {"gipsprofile": SCHEMA,
             "name": name or "server config",
             "exported": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "compat": compat_stamp(server_kind, game_version),
             "overrides": [[list(p), v] for p, v in overrides_to_pairs(overrides)]}
+    if banner_edits:
+        prof["bannerEdits"] = {str(bid): dict(f) for bid, f in banner_edits.items() if f}
+    return prof
 
 
 def load_profile(path):
-    """Read + sanity-check a .gipsprofile file. Returns the profile dict. Raises ValueError."""
+    """Read + sanity-check a .gipsprofile file. Returns the profile dict (with a validated
+    "overrides" list and "bannerEdits" map). Raises ValueError."""
     with open(path, encoding="utf-8") as fh:
         prof = json.load(fh)
     if not isinstance(prof, dict) or "overrides" not in prof or "compat" not in prof:
@@ -228,4 +234,21 @@ def load_profile(path):
             continue                     # silently drop fields this version doesn't know
         clean.append([list(path), coerce(field, v)])
     prof["overrides"] = clean
+    # Banner edits (optional): {banner_id: {editable_field: value}}; drop unknown fields and
+    # coerce each value to the banner field's type so a hand-edited profile can't inject junk.
+    from . import bannerconfig
+    be = {}
+    for bid, fields in (prof.get("bannerEdits") or {}).items():
+        if not isinstance(fields, dict):
+            continue
+        cf = {}
+        for name, val in fields.items():
+            if name in bannerconfig.EDITABLE:
+                try:
+                    cf[name] = bannerconfig.coerce_field(name, val)
+                except (ValueError, TypeError):
+                    continue
+        if cf:
+            be[str(bid)] = cf
+    prof["bannerEdits"] = be
     return prof

@@ -660,14 +660,16 @@ class Controller:
         rec = self.st.get_server(sid)
         c = self.server_compat(sid)
         prof = serverconfig.export_profile(rec.get("config_overrides"), c["serverKind"],
-                                           c["gameVersion"], name)
+                                           c["gameVersion"], name, rec.get("banner_edits"))
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(prof, fh, indent=1)
         return prof
 
     def server_config_import(self, sid, path):
-        """Load a .gipsprofile and apply it if compatible with this server. Raises on mismatch."""
-        from . import serverconfig
+        """Load a .gipsprofile and apply it if compatible with this server: config overrides plus any
+        banner edits (re-applied to this build's banner files; a banner id missing on this build is
+        skipped, not fatal). Raises on incompatibility. Returns the profile with banner counts."""
+        from . import bannerconfig, localservers, serverconfig
         rec = self.st.get_server(sid)
         prof = serverconfig.load_profile(path)
         target = self.server_compat(sid)
@@ -675,9 +677,24 @@ class Controller:
             raise LauncherError(f"That profile is for {prof.get('compat')}, which is not "
                                 f"compatible with this server ({target}).")
         rec["config_overrides"] = prof["overrides"]
+        sdir = localservers.server_dir(self.st, sid)
+        applied, skipped, kept = 0, 0, {}
+        for bid, fields in (prof.get("bannerEdits") or {}).items():
+            try:
+                bannerconfig.apply_edit(sdir, bid, fields)
+                kept[bid] = fields
+                applied += 1
+            except (ValueError, OSError):
+                skipped += 1
+        if kept:
+            merged = dict(rec.get("banner_edits") or {})
+            merged.update(kept)
+            rec["banner_edits"] = merged
         self.st.put_server(sid, rec)
-        log(f"local server {sid}: imported {len(prof['overrides'])} config override(s) "
-            f"(restart to apply)")
+        prof["bannersApplied"], prof["bannersSkipped"] = applied, skipped
+        log(f"local server {sid}: imported {len(prof['overrides'])} config override(s)"
+            + (f" + {applied} banner edit(s)" + (f" ({skipped} skipped)" if skipped else "")
+               if (applied or skipped) else "") + " (restart to apply)")
         return prof
 
     # ---- gacha banner / rotation editor (gipsl.bannerconfig)
@@ -688,10 +705,23 @@ class Controller:
         return [bannerconfig.summary(e) for e in bannerconfig.load_banners(sdir)]
 
     def server_banner_edit(self, sid, banner_id, fields):
-        """Edit one banner's name/type/featured items/currency/rotation end in place."""
+        """Edit one banner's name/type/featured items/currency/rotation end in place, and record the
+        edit on the server record (banner_edits) so it can travel in an exported config profile."""
         from . import bannerconfig, localservers
         sdir = localservers.server_dir(self.st, sid)
         b = bannerconfig.apply_edit(sdir, banner_id, fields)
+        rec = self.st.get_server(sid)
+        be = rec.get("banner_edits") or {}
+        cur = dict(be.get(banner_id) or {})
+        for k, v in fields.items():
+            if k in bannerconfig.EDITABLE:
+                try:
+                    cur[k] = bannerconfig.coerce_field(k, v)
+                except (ValueError, TypeError):
+                    pass
+        be[banner_id] = cur
+        rec["banner_edits"] = be
+        self.st.put_server(sid, rec)
         log(f"local server {sid}: edited banner {banner_id} (restart to apply)")
         return b
 
@@ -704,10 +734,19 @@ class Controller:
         return bid
 
     def server_banner_remove(self, sid, banner_id):
-        """Delete a banner from its file."""
+        """Delete a banner from its file. Removing shifts later banners' indices in that file, so any
+        recorded banner_edits for the SAME file are dropped (conservative — never a stale/misaligned
+        profile; re-edit if needed). Edits and appends to other files are unaffected."""
         from . import bannerconfig, localservers
         sdir = localservers.server_dir(self.st, sid)
         bannerconfig.remove_banner(sdir, banner_id)
+        rec = self.st.get_server(sid)
+        be = rec.get("banner_edits") or {}
+        file_pfx = banner_id.rsplit("#", 1)[0] + "#"
+        kept = {bid: f for bid, f in be.items() if not bid.startswith(file_pfx)}
+        if kept != be:
+            rec["banner_edits"] = kept
+            self.st.put_server(sid, rec)
         log(f"local server {sid}: removed banner {banner_id} (restart to apply)")
 
     # ---- settings
@@ -773,3 +812,4 @@ class Controller:
 
     def set_languages(self, langs, with_videos=False):
         self.st.update(languages=[l for l in langs if l in LANGUAGES], with_videos=bool(with_videos))
+

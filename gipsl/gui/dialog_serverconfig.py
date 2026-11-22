@@ -156,7 +156,11 @@ class ServerConfigDialog:
             self.app.error("Import config", str(e))
             return
         self._reload()
-        self.status.set(f"Imported {len(prof['overrides'])} setting(s) from "
+        banners = prof.get("bannersApplied") or 0
+        skipped = prof.get("bannersSkipped") or 0
+        extra = (f" and {banners} banner edit(s)" if banners else "") + \
+                (f" ({skipped} banner(s) not on this build — skipped)" if skipped else "")
+        self.status.set(f"Imported {len(prof['overrides'])} setting(s){extra} from "
                         f"{prof.get('name') or path}. Restart the server to apply.")
 
     def _reload(self):

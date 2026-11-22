@@ -1,8 +1,9 @@
 """The "Banners" tab of the server config editor: a searchable list of every gacha banner on the
 build, with a form to edit the name, type, featured 5★/4★ items, cost currency and rotation end
-date (the rotation timer), plus add/remove. Banner JSON lives in the build's data/Banners/ files,
-so these edits apply to this build (unlike the portable config.json profile). Weights and fallback
-pools are preserved untouched."""
+date (the rotation timer), plus add/remove. Banner JSON lives in the build's data/Banners/ files;
+edits are applied there in place and also recorded on the server so they travel in the exported
+config profile (gipsl.serverconfig) and re-apply on a compatible build. Weights and fallback pools
+are preserved untouched."""
 import tkinter as tk
 from tkinter import ttk
 
@@ -26,7 +27,8 @@ class BannersTab(ttk.Frame):
         WrapLabel(self, text="Edit this build's gacha banners — the featured 5★/4★ items, the "
                              "banner type, the wish currency and the rotation end date (the "
                              "rotation timer). Pity weights and fallback pools are left untouched. "
-                             "Changes apply on the next server restart.",
+                             "Changes apply on the next server restart, and travel with the config "
+                             "profile (Export/Import) to other compatible builds.",
                   style="Hint.TLabel", minwrap=560).grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
         top = ttk.Frame(self)
