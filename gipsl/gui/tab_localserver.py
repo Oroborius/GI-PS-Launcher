@@ -29,6 +29,7 @@ class LocalServerTab:
         ttk.Button(bb, text="Add existing server...", command=self.add_existing).pack(fill="x")
         ttk.Button(bb, text="Build from patch source...", command=self.build).pack(fill="x", pady=4)
         ttk.Button(bb, text="Database...", command=self.database).pack(fill="x")
+        ttk.Button(bb, text="Configure…", command=self.configure).pack(fill="x", pady=(4, 0))
         ttk.Button(bb, text="Remove", command=self.remove).pack(fill="x", pady=(4, 0))
         WrapLabel(top, text="Optional: only needed to host a server on this computer. Existing "
                             "servers are used in place (no repo needed). Launching against "
@@ -215,6 +216,14 @@ class LocalServerTab:
         dbpath, new = got
         self.app.start_job("database of " + sid, self.c.server_set_db, sid, dbpath, new,
                            locks=(f"server:{sid}",))
+
+    def configure(self):
+        sid = self.selected()
+        if not sid:
+            self.app.error("Configure", "Select a local server first.")
+            return
+        from .dialog_serverconfig import ServerConfigDialog
+        ServerConfigDialog(self.app, sid)
 
     def build(self):
         srcs = self.c.patch_sources()
