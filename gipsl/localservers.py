@@ -171,6 +171,27 @@ def server_logs(settings, sid):
     return os.path.join(settings.server_home(sid), "logs")
 
 
+# Addresses that only reach the host machine itself. A region Ip set to one of these is the
+# default (local play / passcode tunnel); anything else is a host's deliberate LAN/VPN/NetBird
+# co-op advertise address, which we must not revert.
+_LOOPBACK_IPS = frozenset(("", "127.0.0.1", "localhost", "::1", "0.0.0.0"))
+
+
+def regions_customized(sdir):
+    """True when the server's live config.json advertises a non-loopback dispatch region Ip.
+    That means the host hand-set a reachable address (LAN/VPN/NetBird) so friends can join over
+    the network; such an edit is preserved on restart instead of being reverted to 127.0.0.1 by
+    the patch source's config_set. A default/missing config (loopback Ip) returns False."""
+    try:
+        with open(os.path.join(sdir, "config.json"), encoding="utf-8") as fh:
+            live = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    regs = (((live.get("server") or {}).get("dispatch") or {}).get("regions")) or []
+    return any((r.get("Ip") or "").strip() not in _LOOPBACK_IPS
+               for r in regs if isinstance(r, dict))
+
+
 def refresh(settings, sid):
     """Re-check the server's directory; updates and returns the record (status ready /
     incomplete / not built)."""
@@ -568,6 +589,15 @@ def server_spec(settings, sid):
         latest = (settings.get_patch(src).get("server_cfg") or {}).get("config_set")
         if latest:
             config_set = latest
+    # Keep a host's co-op advertise address: if config.json already points the dispatch region
+    # at a reachable (non-loopback) address, drop the patch source's `server.dispatch.regions`
+    # override so it isn't reverted to 127.0.0.1 every restart. Default installs are unaffected.
+    if regions_customized(server_dir(settings, sid)):
+        kept = [(p, v) for p, v in config_set if list(p)[:3] != ["server", "dispatch", "regions"]]
+        if len(kept) != len(config_set):
+            log(f"local server {sid}: keeping your custom dispatch region (co-op advertise "
+                f"address) — the patch source's 127.0.0.1 default is not re-applied")
+        config_set = kept
     return {"dir": server_dir(settings, sid), "artifact": rec["artifact"], "java": rec.get("java"),
             "mongo_port": rec.get("mongo_port") or 27017,
             "config_set": [(p, v) for p, v in config_set] + quest_cs,
