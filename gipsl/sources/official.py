@@ -5,7 +5,6 @@ import importlib.machinery, importlib.util, json, os, sys, time
 
 from ..common import (VERSION_RE, Overall, check_cancel, confirm_download, die, log, stream_run,
                       version_key, write_config_ini, internal_cmd)
-from ..verify import verify_or_die
 
 CACHE_TTL = 24 * 3600
 _gm_mod = None
@@ -205,12 +204,15 @@ def download_official(version, langs, library, with_videos=False, yes=False, ver
     ov = Overall(0, 0, "resolving the build")
     with ov:
         rc = stream_run(cmd, label="[GM]", on_line=lambda l: gm_progress_line(l, ov))
-        if not rc:
+        if rc:
+            die(f"official download failed (GenshinManager exit {rc}); re-run to resume/repair")
+        if verify:
             ov.set_step("verifying")
-            rc2 = _finish_official(version, library, verdir, verify)
-            ov.set_step("done")
-            return rc2
-    die(f"official download failed (GenshinManager exit {rc}); re-run to resume/repair")
+            _verify_and_repair(cmd, verdir, ov)   # auto-repairs bad/missing files (resumes GM)
+        ov.set_step("finishing")
+        out = _finish_official(version, library, verdir, verify)
+        ov.set_step("done")
+        return out
 
 
 def gm_progress_line(line, ov):
@@ -233,6 +235,48 @@ def gm_progress_line(line, ov):
     return True
 
 
+def _verify_and_repair(cmd, verdir, ov=None, attempts=2):
+    """Verify the install against pkg_version (md5 + size). On missing or bad files, delete the
+    corrupt ones and re-run the GenshinManager download — a resume that re-fetches anything whose
+    md5 no longer matches (GenshinManager md5-checks each existing file) — then verify again, up
+    to `attempts` times. Dies only if files are still wrong after the repair passes, or on a
+    structural error (e.g. no pkg_version). This is why a bad download self-heals instead of just
+    being listed in the log."""
+    from ..verify import verify_game
+    for attempt in range(attempts + 1):
+        log(f"verifying {verdir} against pkg_version (md5 + size of every file) ...")
+        rep = verify_game(verdir)
+        for line in rep.lines():
+            log(line)
+        if rep.error:
+            die(f"official download: {rep.error}")
+        if rep.good:
+            return rep
+        if attempt == attempts:
+            die(f"official download: {len(rep.missing)} missing, {len(rep.bad)} bad after "
+                f"{attempts} repair pass(es) — the CDN may be serving corrupt data; re-run the "
+                f"download later to try again")
+        removed = 0
+        for rel, _why in rep.bad:
+            try:
+                os.remove(os.path.join(verdir, *rel.split("/")))
+                removed += 1
+            except OSError:
+                pass
+        log(f"repairing: {len(rep.missing)} missing + {len(rep.bad)} bad file(s) "
+            f"(removed {removed} corrupt) — resuming the download to re-fetch them ...")
+        if ov:
+            ov.set_step("repairing")
+        rc = stream_run(cmd, label="[GM]",
+                        on_line=(lambda l: gm_progress_line(l, ov)) if ov else None)
+        if rc:
+            die(f"official download: repair pass failed (GenshinManager exit {rc}); re-run the "
+                f"download to resume")
+        if ov:
+            ov.set_step("verifying")
+    return rep
+
+
 def _finish_official(version, library, verdir, verify):
     """Receipt -> real version ('latest' renamed), config.ini, full verify."""
     receipt = os.path.join(verdir, ".GenshinManager.json")
@@ -253,9 +297,8 @@ def _finish_official(version, library, verdir, verify):
             log(f"'latest' resolved to {real}; {target} exists, leaving files in {verdir}")
     if not os.path.exists(os.path.join(verdir, "GenshinImpact.exe")):
         die(f"GenshinImpact.exe not found in {verdir} — download incomplete; not writing config.ini")
-    write_config_ini(verdir, real)
+    write_config_ini(verdir, real)               # written last: marks the install complete
     if verify:
-        verify_or_die(verdir, what="official download")
         try:                                     # verified md5s: later hash checks read nothing
             from .. import contenthash as ch
             from ..settings import default_data_dir
