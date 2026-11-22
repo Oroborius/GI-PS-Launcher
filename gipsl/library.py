@@ -32,7 +32,11 @@ def scan(settings):
             base = os.path.basename(path)
             v = base if VERSION_RE.match(base) else "?"
         info = (settings["game_info"] or {}).get(rp) or {}
-        out.append({"version": v, "path": path, "source": src,
+        # A library download writes config.ini only once it has fully finished and verified, so a
+        # library dir with GenshinImpact.exe but no config.ini is an interrupted download (resume
+        # it) rather than a ready install. User-added ("external") installs are trusted as-is.
+        complete = src == "external" or os.path.isfile(os.path.join(path, "config.ini"))
+        out.append({"version": v, "path": path, "source": src, "complete": complete,
                     "languages": installed_languages(path),
                     "content_hash": info.get("content_hash"), "modified": info.get("modified")})
     out.sort(key=lambda e: version_key(e["version"]) if e["version"] != "?" else (), reverse=True)
@@ -48,6 +52,18 @@ def game_dir(settings, version):
         die(f"version {version!r} is not installed (library: {settings.library}) — download it "
             f"first, or add the game dir in Settings")
     return hits[0]["path"]
+
+
+def require_complete(settings, game):
+    """Refuse to launch a library install whose download never finished (no config.ini). The
+    files are used to resume, not to play — so the launcher doesn't start a half-downloaded game
+    as if it were ready."""
+    rp = os.path.realpath(game)
+    for e in scan(settings):
+        if os.path.realpath(e["path"]) == rp and not e.get("complete", True):
+            die(f"{e['version']} at {game} is not fully downloaded — the install did not finish. "
+                f"Resume it in the Game library tab (Download again picks up where it left off), "
+                f"then launch.")
 
 
 def detect_version(settings, path):
