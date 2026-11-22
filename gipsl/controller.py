@@ -608,6 +608,108 @@ class Controller:
         self.st.put_server(sid, rec)
         log(f"local server {sid}: quest mode {'ON' if enabled else 'OFF'} (restart to apply)")
 
+    # ---- per-server config editor (gipsl.serverconfig)
+    def _server_patch_config_set(self, rec):
+        src = rec.get("source")
+        if src and src in self.st.patch_sources():
+            return (self.st.get_patch(src).get("server_cfg") or {}).get("config_set") or []
+        return []
+
+    def server_compat(self, sid):
+        """The stamp a config profile must match to be imported onto this server
+        (serverKind from its patch source, gameVersion from the build)."""
+        from . import serverconfig
+        rec = self.st.get_server(sid) if sid else {}
+        src = rec.get("source")
+        patch = self.st.get_patch(src) if src and src in self.st.patch_sources() else {}
+        kind = src or rec.get("kind") or "unknown"
+        ver = rec.get("version") or patch.get("version") or patch.get("game") or "unknown"
+        return serverconfig.compat_stamp(kind, ver)
+
+    def server_config_values(self, sid):
+        """Current effective value of every editor field: the live config.json with the patch
+        source's config_set and then this server's overrides layered on (as applied at start)."""
+        from . import localservers, serverconfig
+        rec = self.st.get_server(sid)
+        sdir = localservers.server_dir(self.st, sid)
+        return serverconfig.effective_values(sdir, self._server_patch_config_set(rec),
+                                              rec.get("config_overrides"))
+
+    def server_config_save(self, sid, edits):
+        """Apply a {path: value} edit map as per-server config overrides (win on every restart)."""
+        from . import serverconfig
+        rec = self.st.get_server(sid)
+        rec["config_overrides"] = serverconfig.apply_edits(rec.get("config_overrides"), edits)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: saved {len(rec['config_overrides'])} config override(s) "
+            f"(restart to apply)")
+        return rec["config_overrides"]
+
+    def server_config_reset(self, sid):
+        """Clear all per-server config overrides (back to the patch source / build defaults)."""
+        rec = self.st.get_server(sid)
+        rec["config_overrides"] = []
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: config overrides cleared (restart to apply)")
+
+    def server_config_export(self, sid, path, name=None):
+        """Write this server's config overrides to a portable .gipsprofile file."""
+        import json
+
+        from . import serverconfig
+        rec = self.st.get_server(sid)
+        c = self.server_compat(sid)
+        prof = serverconfig.export_profile(rec.get("config_overrides"), c["serverKind"],
+                                           c["gameVersion"], name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(prof, fh, indent=1)
+        return prof
+
+    def server_config_import(self, sid, path):
+        """Load a .gipsprofile and apply it if compatible with this server. Raises on mismatch."""
+        from . import serverconfig
+        rec = self.st.get_server(sid)
+        prof = serverconfig.load_profile(path)
+        target = self.server_compat(sid)
+        if not serverconfig.compatible(prof.get("compat", {}), target):
+            raise LauncherError(f"That profile is for {prof.get('compat')}, which is not "
+                                f"compatible with this server ({target}).")
+        rec["config_overrides"] = prof["overrides"]
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: imported {len(prof['overrides'])} config override(s) "
+            f"(restart to apply)")
+        return prof
+
+    # ---- gacha banner / rotation editor (gipsl.bannerconfig)
+    def server_banners(self, sid):
+        """Display-ready summary of every gacha banner on this server's build."""
+        from . import bannerconfig, localservers
+        sdir = localservers.server_dir(self.st, sid)
+        return [bannerconfig.summary(e) for e in bannerconfig.load_banners(sdir)]
+
+    def server_banner_edit(self, sid, banner_id, fields):
+        """Edit one banner's name/type/featured items/currency/rotation end in place."""
+        from . import bannerconfig, localservers
+        sdir = localservers.server_dir(self.st, sid)
+        b = bannerconfig.apply_edit(sdir, banner_id, fields)
+        log(f"local server {sid}: edited banner {banner_id} (restart to apply)")
+        return b
+
+    def server_banner_add(self, sid, template_file=None):
+        """Clone an existing banner as a new one; returns its id."""
+        from . import bannerconfig, localservers
+        sdir = localservers.server_dir(self.st, sid)
+        bid = bannerconfig.add_banner(sdir, template_file)
+        log(f"local server {sid}: added banner {bid} (restart to apply)")
+        return bid
+
+    def server_banner_remove(self, sid, banner_id):
+        """Delete a banner from its file."""
+        from . import bannerconfig, localservers
+        sdir = localservers.server_dir(self.st, sid)
+        bannerconfig.remove_banner(sdir, banner_id)
+        log(f"local server {sid}: removed banner {banner_id} (restart to apply)")
+
     # ---- settings
     def log_folder(self):
         from . import applog
@@ -671,4 +773,3 @@ class Controller:
 
     def set_languages(self, langs, with_videos=False):
         self.st.update(languages=[l for l in langs if l in LANGUAGES], with_videos=bool(with_videos))
-
