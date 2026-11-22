@@ -555,6 +555,13 @@ def remove_server(settings, sid):
                                            if rec.get("kind") == "existing" else ""))
 
 
+def config_overrides_pairs(rec):
+    """Per-server config edits made in the launcher's config editor (gipsl.serverconfig), stored on
+    the server record as config_overrides. Applied LAST in server_spec so they win over the patch
+    source's config_set and are never reverted on restart — same idea as the Quest Mode toggle."""
+    return [(tuple(p), v) for p, v in (rec.get("config_overrides") or [])]
+
+
 def server_spec(settings, sid):
     """What server.serve() needs."""
     rec = settings.get_server(sid)
@@ -571,7 +578,8 @@ def server_spec(settings, sid):
     if rec.get("kind") == "existing":
         return {"dir": rec["dir"], "artifact": rec["artifact"], "java": rec.get("java"),
                 "mongo_port": mongo_port_of(rec["dir"], rec.get("mongo_port") or 27017),
-                "config_set": quest_cs, "external": True, "logs": logs, "mongo_dir": mongo_dir,
+                "config_set": config_overrides_pairs(rec) + quest_cs, "external": True,
+                "logs": logs, "mongo_dir": mongo_dir,
                 "mongo_dbpath": rec.get("mongo_dbpath"),
                 "mongo_new_db": bool(rec.get("mongo_new_db")),
                 "mongo_choice": "mongo_dbpath" in rec, "on_mongo_port": None}
@@ -600,7 +608,7 @@ def server_spec(settings, sid):
         config_set = kept
     return {"dir": server_dir(settings, sid), "artifact": rec["artifact"], "java": rec.get("java"),
             "mongo_port": rec.get("mongo_port") or 27017,
-            "config_set": [(p, v) for p, v in config_set] + quest_cs,
+            "config_set": [(p, v) for p, v in config_set] + config_overrides_pairs(rec) + quest_cs,
             "logs": logs, "mongo_dir": mongo_dir, "on_mongo_port": on_port}
 
 
