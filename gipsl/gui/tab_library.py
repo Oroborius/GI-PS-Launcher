@@ -128,6 +128,8 @@ class LibraryTab:
             h = e.get("content_hash")
             content = "" if not h else (h[7:19] + "… " + ("(modified)" if e.get("modified")
                                                             else "(official files)"))
+            if not e.get("complete", True):       # interrupted download — Download resumes it
+                content = "⚠ download incomplete — click Download to resume"
             iid = self.tree.insert("", "end", values=(e["version"], ", ".join(e["languages"]) or "none",
                                                       e["source"], content, e["path"]))
             self._paths[iid] = e["path"]
