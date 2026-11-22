@@ -126,6 +126,7 @@ def preflight(settings, version, pid, dispatch=None, osname=None, start_server=N
     rec = settings.get_patch(pid)
     d = target(settings, pid, dispatch)
     game = library.game_dir(settings, version)
+    library.require_complete(settings, game)
     ver = library.version_of(settings, game)
     profiles.confirm_hashes(settings, rec.get("name") or pid, profiles.rec_hashes(rec, ver), game,
                             ver, yes)
@@ -157,6 +158,7 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
     preflight)."""
     osname = osname or profiles.host_os()
     game = library.game_dir(settings, version)
+    library.require_complete(settings, game)
     rec = settings.get_patch(pid)
     ver = library.version_of(settings, game)
     ok, why = profiles.rec_compat(rec, game, ver)
