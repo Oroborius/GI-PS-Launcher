@@ -96,25 +96,45 @@ check("cancel kills the job's child process", j.ok is False and time.time() - t0
 
 # ================================================================= LogTail
 lf = os.path.join(T, "server.log")
+ansi_info = "04:00:41 <\x1b[34mINFO\x1b[0;39m:\x1b[1;30m?\x1b[0;39m> [Gacha] Sending 126 banner(s) to client."
+plain_info = "04:00:41 <INFO:?> [Gacha] Sending 126 banner(s) to client."
 with open(lf, "w") as fh:
-    fh.write("boot\n[INFO] SEND: PingRsp\n[INFO] RECV: PingReq\nready\npart")
-tail = LogTail(lf, hide_packets=True)
-check("tail filters SEND:/RECV:", tail.read_new() == ["boot", "ready"])
+    fh.write(ansi_info + "\n[INFO] \x1b[32mSEND\x1b[0m: PingRsp\n[INFO] RECV: PingReq\nready\n\x1b[38;")
+tail = LogTail(lf, hide_packets=True, ansi=True)
+
+
+def plain(lines):
+    return ["".join(run[0] for run in line) for line in lines]
+
+
+lines = tail.read_new()
+check("tail decodes ANSI colors and filters colorized SEND:/RECV:", plain(lines) == [plain_info, "ready"])
+check("ANSI foreground, bold and resets are preserved as styles",
+      lines[0][1][1:] == ("#7aafff", None, False) and lines[0][3][1:] == ("#778291", None, True)
+      and lines[0][-1][1:] == (None, None, False))
 check("partial line held back", tail.read_new() == [])
 with open(lf, "a") as fh:
-    fh.write("ial line\nmore\n")
-check("partial completed + new line", tail.read_new() == ["partial line", "more"])
+    fh.write("5;36mpartial line\r\n\x1b]8;;https://example.org\x1b\\more\x1b]8;;\x1b\\\n")
+lines = tail.read_new()
+check("split 256-color escape and OSC hyperlink keep text and multiline color",
+      lines == [[("partial line", "#00af87", None, False)], [("more", "#00af87", None, False)]])
 tail.hide_packets = False
-check("toggle shows packet lines from history", "[INFO] SEND: PingRsp" in tail.lines()
-      and len(tail.lines()) == 6)
+check("toggle shows decoded packet lines from history", plain(tail.lines()) == [
+    plain_info, "[INFO] SEND: PingRsp", "[INFO] RECV: PingReq", "ready", "partial line", "more"])
+with open(lf) as fh:
+    check("tail leaves the log file untouched", fh.readline() == ansi_info + "\n")
 tail.hide_packets = True
 os.replace(lf, lf + ".1")                       # rotation (new inode)
 with open(lf, "w") as fh:
     fh.write("after rotation\n")
-check("rotation detected", tail.read_new() == ["after rotation"])
+check("rotation resets ANSI style", tail.read_new() == [[("after rotation", None, None, False)]])
 with open(lf, "w") as fh:                       # truncation, same inode
-    fh.write("x\n")
-check("truncation detected", tail.read_new() == ["x"])
+    fh.write("\x1b[2Kx\n")
+check("truncation detected and cursor commands ignored", plain(tail.read_new()) == ["x"])
+with open(lf, "a") as fh:
+    fh.write("\x1b[38;2;1;2;3;48:2::4:5:6mRGB\x1b[39;49m default\n")
+check("truecolor foreground, background and independent resets decoded",
+      tail.read_new() == [[("RGB", "#010203", "#040506", False), (" default", None, None, False)]])
 check("missing file -> no lines", LogTail(os.path.join(T, "nope.log")).read_new() == [])
 
 # ================================================================= Controller data helpers
@@ -338,18 +358,43 @@ root.winfo_screenheight.return_value = 1080
 st.update(window={"geometry": "1100x760+5000+40", "log_height": 0})   # off-screen x: clamped
 st.update(background={"mode": "none", "custom": ""})          # no network from this test
 try:
-    a = gapp.App(root, st)
+    with mock.patch.object(tkm, "Text", wraps=widget) as text_factory:
+        a = gapp.App(root, st)
     built = True
 except Exception as e:
     import traceback; traceback.print_exc()
     built = False
-check("App builds with all five tabs (Patches replaces Servers)",
-      built and list(a.tabs) == ["play", "library", "patches", "local", "settings"])
+check("App builds with all six tabs",
+      built and list(a.tabs) == ["play", "library", "patches", "local", "coop", "settings"])
 if built:
     play, lib, srv, loc, sett = (a.tabs[k] for k in ("play", "library", "patches", "local", "settings"))
+    console_options = next(call.kwargs for call in text_factory.call_args_list if call.args == (loc.log,))
+    check("Local server: console uses the named fixed-width font and wraps words",
+          console_options["font"] == "TkFixedFont" and console_options["wrap"] == "word")
+    from gipsl.gui import widgets as _gw
+    with mock.patch.object(_gw.sys, "platform", "win32"), \
+         mock.patch.object(fontm, "families", create=True, return_value=("Segoe UI", "Consolas", "Cascadia Mono")):
+        check("Windows monospace prefers Cascadia Mono", _gw.mono_font(root) == ("Cascadia Mono", 10)
+              and _gw.mono_font(root, 11) == ("Cascadia Mono", 11))
+    with mock.patch.object(_gw.sys, "platform", "win32"), \
+         mock.patch.object(fontm, "families", create=True, return_value=("Segoe UI", "Consolas")):
+        check("Windows monospace falls back to Consolas", _gw.mono_font(root) == ("Consolas", 10))
+    with mock.patch.object(_gw.sys, "platform", "win32"), \
+         mock.patch.object(fontm, "families", create=True, return_value=("Segoe UI",)):
+        check("Windows monospace falls back to TkFixedFont when neither is present",
+              _gw.mono_font(root) == "TkFixedFont")
+    check("Update button inset from top and right edges",
+          a.update_btn.place.call_args == mock.call(relx=1.0, x=-8, y=6, anchor="ne"))
+    nb_cfg = [c.kwargs for c in a.style.configure.call_args_list if c.args == ("TNotebook",)]
+    tab_map = [c.kwargs for c in a.style.map.call_args_list if c.args == ("TNotebook.Tab",)]
+    check("Notebook aligns first tab with client box and keeps selected tab full-size + evenly bordered",
+          nb_cfg and nb_cfg[-1].get("padding") == (8, 6, 8, 0) and nb_cfg[-1].get("tabmargins") == (0, 0, 0, 0)
+          and tab_map and tab_map[-1].get("padding") == [("selected", (14, 6))]
+          and tab_map[-1].get("lightcolor") == tab_map[-1].get("darkcolor")
+          and ("selected", a.palette["accent"]) in tab_map[-1].get("bordercolor", ()))
     titles = [cl[1].get("text") for cl in a.nb.add.call_args_list]
-    check("tab titles: Play, Game library, Patches, Local server, Settings",
-          titles == ["Play", "Game library", "Patches", "Local server", "Settings"])
+    check("tab titles: Play, Game library, Patches, Local server, Co-op, Settings",
+          titles == ["Play", "Game library", "Patches", "Local server", "Co-op", "Settings"])
     geo = [cl[0][0] for cl in root.geometry.call_args_list if cl[0]]
     check("Window: remembered size restored, position clamped onto the screen",
           geo and geo[-1] == "1100x760+820+40")
@@ -407,6 +452,13 @@ if built:
     vals = [cl[1]["values"] for cl in loc.tree.insert.call_args_list]
     check("Local server: existing server listed as ready", any(v[0] == lp and v[3] == "ready" and v[-1] == sdir
                                                              for v in vals) and loc.pid == lp)
+    with open(loc.tail.path, "a") as fh:
+        fh.write(ansi_info + "\n")
+    loc.tick()
+    rendered = loc.log.text.insert.call_args.args[1:]
+    check("Local server: live console inserts clean text with Tk color tags",
+          "".join(rendered[::2]) == plain_info + "\n" and rendered[3]
+          and mock.call(rendered[3][0], foreground="#7aafff") in loc.log.text.tag_configure.call_args_list)
     asked = []
     fd.askdirectory = lambda *a_, **k_: sdir
     sd.askstring = lambda *a_, **k_: asked.append(a_) or "Again"

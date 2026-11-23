@@ -6,6 +6,7 @@ common.JobContext (log/progress/confirm/cancel). The GUI polls Job.poll() from i
 import collections, os, queue, threading, time
 
 from . import common
+from .ansi import AnsiLog
 from .common import JobContext, LauncherError, log, set_ctx
 
 
@@ -107,17 +108,21 @@ PACKET_MARKERS = ("SEND:", "RECV:")
 
 class LogTail:
     """Incremental reader of a growing log file (handles truncation and rotation). Keeps the
-    last `keep` raw lines so the packet filter can be toggled after the fact."""
-    def __init__(self, path, hide_packets=True, keep=5000):
+    last `keep` lines before packet filtering. `ansi=True` returns styled runs per line."""
+    def __init__(self, path, hide_packets=True, keep=5000, *, ansi=False):
         self.path = path
         self.hide_packets = hide_packets
         self.raw = collections.deque(maxlen=keep)
         self.offset = 0
         self.ident = None
         self.partial = b""
+        self.ansi = AnsiLog() if ansi else None
 
     def visible(self, line):
-        return not (self.hide_packets and any(m in line for m in PACKET_MARKERS))
+        if not self.hide_packets:
+            return True
+        text = "".join(run[0] for run in line) if self.ansi else line
+        return not any(m in text for m in PACKET_MARKERS)
 
     def read_new(self):
         """New complete lines since the last call, filtered."""
@@ -128,6 +133,8 @@ class LogTail:
         ident = (st.st_dev, st.st_ino) if os.name != "nt" else None
         if (self.ident is not None and ident != self.ident) or st.st_size < self.offset:
             self.offset, self.partial = 0, b""      # rotated or truncated: start over
+            if self.ansi:
+                self.ansi = AnsiLog()
         self.ident = ident
         if st.st_size == self.offset:
             return []
@@ -142,6 +149,8 @@ class LogTail:
         parts = data.split(b"\n")
         self.partial = parts.pop()
         new = [p.decode("utf-8", "replace").rstrip("\r") for p in parts]
+        if self.ansi:
+            new = [self.ansi.line(line) for line in new]
         self.raw.extend(new)
         return [l for l in new if self.visible(l)]
 
@@ -565,7 +574,7 @@ class Controller:
 
     def server_log_tail(self, sid, hide_packets=None):
         hp = self.st["server_log_filter"] if hide_packets is None else hide_packets
-        return LogTail(os.path.join(self.server_logs(sid), "server.log"), hp)
+        return LogTail(os.path.join(self.server_logs(sid), "server.log"), hp, ansi=True)
 
     def server_status(self, sid):
         from . import localservers
@@ -812,4 +821,3 @@ class Controller:
 
     def set_languages(self, langs, with_videos=False):
         self.st.update(languages=[l for l in langs if l in LANGUAGES], with_videos=bool(with_videos))
-
