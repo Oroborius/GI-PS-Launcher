@@ -8,7 +8,7 @@ This guide is for people who publish things that GI-PS-Launcher reads:
 * **Mirrors.** A static file host with a packed, **unpatched** game. It holds
   `gameassets.cfg` per version folder and, optionally, `gameassets-index.cfg` at the root.
 
-It describes launcher **3.2.x** (`gi-ps-launcher --version`). File formats are versioned with
+It describes launcher **3.8.x** (`gi-ps-launcher --version`). File formats are versioned with
 a `schema` number. A launcher refuses a schema newer than the one it understands and says
 "update the launcher", so use the oldest schema that has the features you need.
 
@@ -697,7 +697,7 @@ languages = English
 sets = game, audio-English
 total_size = 95470902823
 created = 2026-11-18T05:24:02Z
-packer = gi-ps-launcher 3.2.2
+packer = gi-ps-launcher 3.8.0
 pkg_version_md5 = <32 hex>
 content_hash = sha256:<64 hex>
 content_files = <number>
