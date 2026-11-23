@@ -384,3 +384,33 @@ home's runners/prefixes: `GIPSL_RUNTIME_SEARCH_HOME`).
 Official downloads are tested against a fake sophon CDN on 127.0.0.1
 (`tests/fixtures/fakes/fake_sophon.py`). Testing hook: `GIPSL_SOPHON_API=http://127.0.0.1:PORT`
 points GenshinManager's getBuild API at such a fake (it is never needed for normal use).
+
+## Credits
+
+This launcher stands on a lot of other people's work — thank you to everyone who
+contributed, directly or indirectly.
+
+**Direct contributors**
+
+- **oroborius** — author and maintainer.
+- **aster** ([aster.sh](https://aster.sh/) · `@asterssh`) — launcher UI fixes and the
+  terminal ANSI/SGR renderer that makes the server-log consoles readable (PR #1).
+
+**Built on the work of (indirect)**
+
+- **[LunaGC-Renewed](https://github.com/Merprose2/LunaGC-Renewed)** and
+  **[LunaGCR-Resources](https://github.com/Merprose2/LunaGCR-Resources)** by Merprose2 —
+  the private server this launcher downloads, patches and hosts.
+- **[Grasscutter](https://github.com/Grasscutters/Grasscutter)** and its many contributors —
+  the server lineage LunaGC descends from.
+- **xeondev** — the client encryption patch the Windows/Wine builds apply.
+- **[Wine](https://www.winehq.org/)**, **Proton** (dwproton build) and
+  **[DXVK](https://github.com/doitsujin/dxvk)** — the compatibility layer, runner and
+  Direct3D→Vulkan translation that run the Windows client on Linux.
+- **[an-anime-game-launcher](https://github.com/an-anime-team/an-anime-game-launcher)** —
+  the Wine-prefix approach this builds on.
+- **[MongoDB](https://www.mongodb.com/)** — the server's datastore.
+
+And, of course, **HoYoverse / miHoYo**, the creators of Genshin Impact. This is an
+unofficial, fan-made tool for self-hosted and offline play; it is not affiliated with,
+endorsed by, or connected to HoYoverse in any way.
