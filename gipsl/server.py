@@ -516,6 +516,15 @@ def serve(spec, pidf):
     jar = contained(sdir, spec["artifact"], "artifact")
     if not os.path.isfile(jar):
         die(f"server jar missing: {jar} — build the server again / check the server directory")
+    # SB-20: silence the newer-JDK startup warnings. Each flag is gated by Java version because an
+    # unrecognized -XX/-- option makes the JVM refuse to start:
+    #   --enable-native-access     (restricted-method / native-access warning)  JDK 16+
+    #   --sun-misc-unsafe-memory-access=allow  (netty's sun.misc.Unsafe warning) JDK 23+ only
+    jflags = []
+    if (jm or 0) >= 16:
+        jflags.append("--enable-native-access=ALL-UNNAMED")
+    if (jm or 0) >= 23:
+        jflags.append("--sun-misc-unsafe-memory-access=allow")
     config_set = [(p, v) for p, v in spec.get("config_set") or []]
     if os.name != "nt" and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _sigterm)
@@ -547,7 +556,7 @@ def serve(spec, pidf):
         cfgjson = os.path.join(sdir, "config.json")
         if not os.path.isfile(cfgjson) and not spec.get("external"):
             log("first start: letting the server write its default config.json")
-            gen = popen_hidden([java, "-jar", jar], cwd=sdir, stdin=subprocess.PIPE,
+            gen = popen_hidden([java, *jflags, "-jar", jar], cwd=sdir, stdin=subprocess.PIPE,
                                    **bg_flags())
             end = time.monotonic() + 120
             while time.monotonic() < end and gen.poll() is None and not os.path.isfile(cfgjson) \
@@ -565,10 +574,11 @@ def serve(spec, pidf):
         else:
             apply_server_config(cfgjson, mport, config_set)
         jargs = ["-debugall"] if os.environ.get("GIPSL_SERVER_DEBUG") else []   # verbose server log
-        log(f"server$ {java} -jar {jar} {' '.join(jargs)}  (in {sdir}; stop: Ctrl+C / run-server --stop)")
+        log(f"server$ {java} {' '.join(jflags)} -jar {jar} {' '.join(jargs)}  "
+            f"(in {sdir}; stop: Ctrl+C / run-server --stop)")
         # stdin is a pipe we keep open and never close: the LunaGC console spams "EOF
         # detected" when its stdin hits EOF (e.g. /dev/null or a closed terminal)
-        jp[0] = popen_hidden([java, "-jar", jar, *jargs], cwd=sdir, stdin=subprocess.PIPE,
+        jp[0] = popen_hidden([java, *jflags, "-jar", jar, *jargs], cwd=sdir, stdin=subprocess.PIPE,
                                  **bg_flags())
         console = ConsoleServer(logs, write)
         if sys.stdin is not None and sys.stdin.isatty():

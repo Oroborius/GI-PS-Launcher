@@ -405,3 +405,77 @@ def choice_dialog(root, title, prompt, options):
         pass
     root.wait_window(top)
     return result["v"]
+
+
+def pick_items(root, title, options, preselected=None, multi=True):
+    """Modal searchable picker over options = [(id, name), ...]. Type to filter by name or id,
+    click to (de)select; selection persists across searches. Returns the list of chosen ids, or
+    None if cancelled. multi=False keeps at most one."""
+    if not options:
+        return None
+    chosen = set(preselected or [])
+    top = tk.Toplevel(root)
+    top.title(title)
+    top.transient(root)
+    top.columnconfigure(0, weight=1)
+    top.rowconfigure(1, weight=1)
+    sv = tk.StringVar()
+    se = ttk.Entry(top, textvariable=sv)
+    se.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
+    fr = ttk.Frame(top)
+    fr.grid(row=1, column=0, sticky="nsew", padx=10)
+    fr.rowconfigure(0, weight=1)
+    fr.columnconfigure(0, weight=1)
+    lb = tk.Listbox(fr, selectmode=("extended" if multi else "browse"), height=15,
+                    exportselection=False, activestyle="none")
+    ys = ttk.Scrollbar(fr, orient="vertical", command=lb.yview)
+    lb.configure(yscrollcommand=ys.set)
+    lb.grid(row=0, column=0, sticky="nsew")
+    ys.grid(row=0, column=1, sticky="ns")
+    shown = []
+
+    def refill(*_):
+        q = sv.get().strip().lower()
+        lb.delete(0, "end")
+        shown.clear()
+        for i, n in options:
+            if q and q not in n.lower() and q not in str(i):
+                continue
+            shown.append((i, n))
+            lb.insert("end", f"{n}   ({i})")
+            if i in chosen:
+                lb.selection_set("end")
+
+    def on_sel(*_):
+        sel = {shown[idx][0] for idx in lb.curselection()}
+        for i, _n in shown:
+            (chosen.add if i in sel else chosen.discard)(i)
+        if not multi and len(chosen) > 1:
+            chosen.clear()
+            chosen.update(sel if len(sel) == 1 else list(sel)[:1])
+
+    lb.bind("<<ListboxSelect>>", on_sel)
+    sv.trace_add("write", refill)
+    refill()
+    cnt = tk.StringVar()
+    ttk.Label(top, textvariable=cnt, style="Hint.TLabel").grid(row=2, column=0, sticky="w", padx=10)
+    result = {"v": None}
+    btns = ttk.Frame(top)
+    btns.grid(row=3, column=0, sticky="ew", padx=10, pady=10)
+
+    def done(ok):
+        if ok:
+            on_sel()
+            result["v"] = list(chosen)
+        top.destroy()
+    ttk.Button(btns, text="OK", command=lambda: done(True)).pack(side="right")
+    ttk.Button(btns, text="Cancel", command=lambda: done(False)).pack(side="right", padx=6)
+    top.protocol("WM_DELETE_WINDOW", lambda: done(False))
+    top.geometry("380x460")
+    se.focus_set()
+    try:
+        top.grab_set()
+    except tk.TclError:
+        pass
+    root.wait_window(top)
+    return result["v"]

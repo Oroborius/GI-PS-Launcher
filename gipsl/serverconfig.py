@@ -77,17 +77,39 @@ SECTIONS = [
     ("Shop", [
         _f((*GO, "enableShopItems"), "Shop items enabled", "bool",
            "Serve the in-game shop goods."),
-        _f((*GO, "artifactShop", "enabled"), "Artifact shop enabled", "bool",
-           "Enable the artifact shop (buy fully-levelled artifacts)."),
-        _f((*GO, "artifactShop", "moraCost"), "Artifact price (Mora)", "int",
-           "Mora cost per artifact piece.", 0, 100000000, 1000),
-        _f((*GO, "artifactShop", "primogemCost"), "Artifact price (Primogems)", "int",
-           "Optional Primogem cost per piece (0 = none).", 0, 100000000, 10),
     ]),
 ]
 
 # Flat path -> field, for validation/lookup.
 FIELDS = {f["path"]: f for _, fs in SECTIONS for f in fs}
+
+# Official Genshin 7.0.0 values — what a vanilla retail server runs with. "Set to official defaults"
+# applies these as per-server overrides so the server behaves like retail; the host can then tweak.
+# Verified against official docs: Original Resin cap 200 (since v4.7) regenerating 1/8 min (480 s);
+# rates are 1x; teams are 4. Inventory limits and the Abyss schedule are server/storage concerns (not
+# retail "behavior", and exact caps vary by patch) so they're left at the build's values, not forced.
+OFFICIAL_DEFAULTS = {
+    (*GO, "rates", "adventureExp"): 1.0,
+    (*GO, "rates", "mora"): 1.0,
+    (*GO, "rates", "leyLines"): 1.0,
+    (*GO, "resinOptions", "resinUsage"): True,
+    (*GO, "resinOptions", "cap"): 200,
+    (*GO, "resinOptions", "rechargeTime"): 480,
+    (*GO, "staminaUsage"): True,
+    (*GO, "energyUsage"): True,
+    (*GO, "questing", "enabled"): True,
+    (*GO, "trialCostumes"): False,
+    (*GO, "fishhookTeleport"): False,
+    (*GO, "avatarLimits", "singlePlayerTeam"): 4,
+    (*GO, "avatarLimits", "multiplayerTeam"): 4,
+    (*GO, "enableShopItems"): True,
+}
+
+
+def official_defaults():
+    """{path tuple: official-7.0.0 value} for the fields a vanilla retail server uses (only fields the
+    editor actually knows). Applied by the 'Set to official defaults' action."""
+    return {p: v for p, v in OFFICIAL_DEFAULTS.items() if p in FIELDS}
 
 
 # ---- nested dict access -----------------------------------------------------
