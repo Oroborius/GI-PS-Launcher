@@ -10,7 +10,7 @@ from tkinter import font as tkfont, messagebox, ttk
 
 from .. import __version__, background as bgm
 from ..controller import Controller, Job
-from .widgets import LogPane, confirm_dialog
+from .widgets import LogPane, confirm_dialog, mono_font
 
 POLL_MS = 120
 LOG_LINES = 5                  # default height of the job log (text lines)
@@ -39,6 +39,10 @@ def setup_style(root):
             style.theme_use(want)
         elif not want and style.theme_use() == "default" and "clam" in names:
             style.theme_use("clam")
+        if style.theme_use() == "clam":
+            style.configure("TNotebook", padding=(8, 6, 8, 0), tabmargins=(0, 0, 0, 0))
+            style.configure("TNotebook.Tab", padding=(14, 6), focusthickness=0)
+            style.map("TNotebook.Tab", padding=[("selected", (14, 6))])
     except (tk.TclError, TypeError):
         pass
     try:                                 # row height follows the font (HiDPI, big fonts)
@@ -129,23 +133,26 @@ class App:
             self.nb.enable_traversal()          # Ctrl+Tab / Ctrl+Shift+Tab switch tabs
         except (tk.TclError, AttributeError):
             pass
-        # Right-aligned "Update" control that rides in the tab strip (looks like a tab, sits far
-        # right). Pulls the latest patches from the repo and rebuilds hosted servers in place.
+        # Right-aligned "Update" control in the tab strip, inset to match the notebook margins.
+        # Pulls the latest patches from the repo and rebuilds hosted servers in place.
         try:
-            ttk.Style(root).configure("Tabish.TButton", padding=(12, 4), relief="raised")
+            ttk.Style(root).configure("Tabish.TButton", padding=(12, 2), relief="raised")
             self.update_btn = ttk.Button(self.nb, text="↻ Update", style="Tabish.TButton",
                                          command=self.do_update, takefocus=0)
-            self.update_btn.place(relx=1.0, y=0, anchor="ne", x=-1)
+            self._place_update_btn()
             self.update_btn.lift()                      # above the tab page / background art
             # keep it pinned top-right if the window resizes
-            self.nb.bind("<Configure>",
-                         lambda e: self.update_btn.place(relx=1.0, y=0, anchor="ne", x=-1), add="+")
+            self.nb.bind("<Configure>", lambda e: self._place_update_btn(), add="+")
         except tk.TclError:
             self.update_btn = None
         self.refresh_all()
         self.place_window()
         self.load_background()
         self._after = self.root.after(POLL_MS, self._tick)
+
+    def _place_update_btn(self):
+        if getattr(self, "update_btn", None) is not None:
+            self.update_btn.place(relx=1.0, x=-8, y=6, anchor="ne")
 
     # ---- window size / position
     def _screen(self):
@@ -161,7 +168,7 @@ class App:
             bodies = [t.frame.body for t in self.tabs.values() if hasattr(t.frame, "body")]
             bw = max([int(b.winfo_reqwidth()) for b in bodies] + [int(self.nb.winfo_reqwidth())])
             bh = max([int(b.winfo_reqheight()) for b in bodies] + [300])
-            tabbar = 34
+            tabbar = 42
             logh = self._log_height()
             barh = int(root.grid_slaves(row=1, column=0)[0].winfo_reqheight()) if \
                 root.grid_slaves(row=1, column=0) else 32
@@ -191,7 +198,10 @@ class App:
         if saved >= 40:
             return saved
         try:
-            ls = int(tkfont.Font(font=("TkFixedFont", 9)).metrics("linespace"))
+            mono = mono_font(self.root)
+            fn = tkfont.nametofont(mono, root=self.root) if isinstance(mono, str) \
+                else tkfont.Font(root=self.root, font=mono)
+            ls = int(fn.metrics("linespace"))
             lines = LOG_LINES if self._screen()[1] >= 800 else LOG_LINES - 1   # small screens
         except (tk.TclError, TypeError, ValueError, RuntimeError):
             ls, lines = 15, LOG_LINES

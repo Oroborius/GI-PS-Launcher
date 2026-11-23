@@ -62,7 +62,8 @@ class LocalServerTab:
         self.state = tk.StringVar(value="")
         WrapLabel(ctl, textvariable=self.state).grid(row=1, column=0, columnspan=4, sticky="ew",
                                                      pady=(4, 0))
-        self.log = LogPane(f, height=10)
+        self.log = LogPane(f, height=10, wrap="word")
+        self.log.text.configure(padx=8, pady=6, spacing1=2)
         self.log.grid(row=2, column=0, sticky="nsew", pady=6)
         f.rowconfigure(2, weight=1)
         cmd = ttk.Frame(f)

@@ -1,12 +1,36 @@
 """Reusable widgets: log pane, scrollable tab body, wrapping label, read-only path field,
 tooltip, empty-state hint, scrolled tree, labelled row helper, and the confirmation dialog
 (shows build commands verbatim in a read-only scrollable text)."""
+import sys
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 
 MAX_LOG_LINES = 5000
 PAD = 10                                   # outer padding of every tab
 HINT = "#666"                              # secondary-text colour
+WIN_MONO_FAMILIES = ("Cascadia Mono", "Consolas")
+
+
+def mono_font(root=None, size=None):
+    """Monospace font spec: ClearType Cascadia Mono / Consolas on Windows when installed,
+    falling back to Tk's symbolic TkFixedFont everywhere."""
+    if sys.platform.startswith("win"):
+        try:
+            by_low = {f.lower(): f for f in tkfont.families(root) if isinstance(f, str)}
+            for want in WIN_MONO_FAMILIES:
+                fam = by_low.get(want.lower())
+                if fam:
+                    return (fam, size or 10)
+        except (tk.TclError, AttributeError, TypeError, RuntimeError):
+            pass
+    if size is not None:
+        try:
+            fam = tkfont.nametofont("TkFixedFont", root=root).actual("family")
+            if isinstance(fam, str) and fam:
+                return (fam, size)
+        except (tk.TclError, AttributeError, TypeError, RuntimeError):
+            pass
+    return "TkFixedFont"
 
 
 class LogPane(ttk.Frame):
@@ -14,8 +38,9 @@ class LogPane(ttk.Frame):
     wrap="word" wraps long lines instead of offering a horizontal scrollbar."""
     def __init__(self, parent, height=10, wrap="none"):
         super().__init__(parent)
+        self._font = mono_font(self)
         self.text = tk.Text(self, height=height, wrap=wrap, state="disabled",
-                            font=("TkFixedFont", 9), width=40)
+                            font=self._font, width=40)
         ys = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=ys.set)
         self.text.grid(row=0, column=0, sticky="nsew")
@@ -27,6 +52,8 @@ class LogPane(ttk.Frame):
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
         self.count = 0
+        self._ansi_tags = {}
+        self._bold_font = None
 
     def _at_end(self):
         try:
@@ -41,7 +68,16 @@ class LogPane(ttk.Frame):
             return
         follow = self._at_end()
         self.text.configure(state="normal")
-        self.text.insert("end", "".join(l + "\n" for l in lines))
+        if isinstance(lines[0], str):
+            self.text.insert("end", "".join(l + "\n" for l in lines))
+        else:
+            # Tk accepts multiple text/tag pairs in one insert; the text stays copyable.
+            batch = []
+            for line in lines:
+                for text, fg, bg, bold in line:
+                    batch.extend((text, self._ansi_tag((fg, bg, bold))))
+                batch.extend(("\n", ()))
+            self.text.insert("end", *batch)
         self.count += len(lines)
         if self.count > MAX_LOG_LINES:
             cut = self.count - MAX_LOG_LINES
@@ -51,6 +87,32 @@ class LogPane(ttk.Frame):
         if follow:
             self.text.see("end")
 
+    def _ansi_tag(self, style):
+        fg, bg, bold = style
+        if not (fg or bg or bold):
+            return ()
+        if style not in self._ansi_tags:
+            # Keep arbitrary RGB output from creating an unbounded number of Tk tags.
+            if len(self._ansi_tags) >= 1024:
+                return ()
+            opts = {}
+            if fg:
+                opts["foreground"] = fg
+            if bg:
+                opts["background"] = bg
+            if bold:
+                if self._bold_font is None:
+                    self._bold_font = (tkfont.nametofont(self._font, root=self).copy()
+                                       if isinstance(self._font, str)
+                                       else tkfont.Font(root=self, font=self._font))
+                    self._bold_font.configure(weight="bold")
+                opts["font"] = self._bold_font
+            tag = f"ansi{len(self._ansi_tags)}"
+            self.text.tag_configure(tag, **opts)
+            self.text.tag_lower(tag, "sel")
+            self._ansi_tags[style] = (tag,)
+        return self._ansi_tags[style]
+
     def set_lines(self, lines):
         self.clear()
         self.append(list(lines)[-MAX_LOG_LINES:])
@@ -58,6 +120,9 @@ class LogPane(ttk.Frame):
     def clear(self):
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
+        if self._ansi_tags:
+            self.text.tag_delete(*(tags[0] for tags in self._ansi_tags.values()))
+            self._ansi_tags.clear()
         self.text.configure(state="disabled")
         self.count = 0
 
@@ -75,7 +140,7 @@ def confirm_dialog(root, title, details, labels=None):
     frm = ttk.Frame(top)
     frm.pack(fill="both", expand=True, padx=10)
     txt = tk.Text(frm, width=110, height=min(30, max(6, str(details or "").count("\n") + 2)),
-                  wrap="none", font=("TkFixedFont", 9))
+                  wrap="none", font=mono_font(top))
     ys = ttk.Scrollbar(frm, orient="vertical", command=txt.yview)
     xs = ttk.Scrollbar(frm, orient="horizontal", command=txt.xview)
     txt.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
