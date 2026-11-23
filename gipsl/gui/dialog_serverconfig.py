@@ -61,12 +61,13 @@ class ServerConfigDialog:
 
         btns = ttk.Frame(outer)
         btns.grid(row=2, column=0, sticky="ew", pady=(8, 0))
-        btns.columnconfigure(2, weight=1)
+        btns.columnconfigure(3, weight=1)
         ttk.Button(btns, text="Save", command=self.save).grid(row=0, column=0)
-        ttk.Button(btns, text="Reset to defaults", command=self.reset).grid(row=0, column=1, padx=6)
-        ttk.Button(btns, text="Export profile…", command=self.export).grid(row=0, column=3, padx=(0, 4))
-        ttk.Button(btns, text="Import profile…", command=self.do_import).grid(row=0, column=4)
-        ttk.Button(btns, text="Close", command=top.destroy).grid(row=0, column=5, padx=(6, 0))
+        ttk.Button(btns, text="Official defaults", command=self.official).grid(row=0, column=1, padx=6)
+        ttk.Button(btns, text="Reset to build defaults", command=self.reset).grid(row=0, column=2)
+        ttk.Button(btns, text="Export profile…", command=self.export).grid(row=0, column=4, padx=(0, 4))
+        ttk.Button(btns, text="Import profile…", command=self.do_import).grid(row=0, column=5)
+        ttk.Button(btns, text="Close", command=top.destroy).grid(row=0, column=6, padx=(6, 0))
         self.status = tk.StringVar()
         WrapLabel(outer, textvariable=self.status, style="Hint.TLabel").grid(
             row=3, column=0, sticky="ew", pady=(6, 0))
@@ -128,6 +129,16 @@ class ServerConfigDialog:
         self.c.server_config_reset(self.sid)
         self._reload()
         self.status.set("Reset to build defaults. Restart the server to apply.")
+
+    def official(self):
+        if not self.app.ask("Official defaults", "Set this server to the official Genshin 7.0.0 "
+                                                 "defaults — 1× rates, resin consumed (cap 200), "
+                                                 "stamina/energy on, 4-character teams, shop on? "
+                                                 "You can still tweak any value afterwards."):
+            return
+        self.c.server_config_official_defaults(self.sid)
+        self._reload()
+        self.status.set("Set to official Genshin 7.0.0 defaults. Restart the server to apply.")
 
     def export(self):
         path = filedialog.asksaveasfilename(

@@ -158,6 +158,42 @@ def add_banner(server_dir, template_file=None):
     return f"{rel}#{len(arr) - 1}"
 
 
+def create_banner(server_dir, gacha_type, fields, file=None):
+    """Create a NEW banner of `gacha_type` by cloning an authentic template of that same type (so the
+    real pity curves, weights and fallback pools from the game data are preserved — the banner behaves
+    exactly like an official one of that type), assigning a fresh unique scheduleId + sortId, and
+    applying the editable `fields` (comment, rateUpItems5/4, costItemId, endTime). Appends to `file`
+    (relative path) or the template's file. Returns the new banner id. Raises ValueError with no
+    template of that type."""
+    import copy
+    entries = load_banners(server_dir)
+    if not entries:
+        raise ValueError("no existing banners to base a new one on")
+    gt = int(gacha_type)
+    tmpl = next((e for e in entries if e["banner"].get("gachaType") == gt), None)
+    if tmpl is None:
+        raise ValueError(f"no existing banner of type {gt} to base the new one on "
+                         f"(need one real banner of that type as the template)")
+    scheds = [e["banner"].get("scheduleId") for e in entries if isinstance(e["banner"].get("scheduleId"), int)]
+    sorts = [e["banner"].get("sortId") for e in entries if isinstance(e["banner"].get("sortId"), int)]
+    target = os.path.join(banners_root(server_dir), file) if file else tmpl["file"]
+    with open(target, encoding="utf-8") as fh:
+        arr = json.load(fh)
+    nb = copy.deepcopy(tmpl["banner"])
+    nb["gachaType"] = gt
+    nb["scheduleId"] = (max(scheds) if scheds else 0) + 1
+    nb["sortId"] = (max(sorts) if sorts else 0) + 1
+    nb["comment"] = str(fields.get("comment") or (nb.get("comment") or "Banner") + " (new)")
+    for k in ("rateUpItems5", "rateUpItems4", "costItemId", "endTime"):
+        v = fields.get(k)
+        if v not in (None, ""):
+            nb[k] = coerce_field(k, v)
+    arr.append(nb)
+    _write_file(target, arr)
+    rel = os.path.relpath(target, banners_root(server_dir))
+    return f"{rel}#{len(arr) - 1}"
+
+
 def remove_banner(server_dir, banner_id):
     rel, _, idx = banner_id.rpartition("#")
     path = os.path.join(banners_root(server_dir), rel)

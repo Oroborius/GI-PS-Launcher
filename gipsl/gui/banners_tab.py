@@ -9,7 +9,7 @@ from tkinter import ttk
 
 from .. import bannerconfig as bc
 from ..common import LauncherError
-from .widgets import PAD, Tooltip, WrapLabel, scrolled_tree
+from .widgets import PAD, Tooltip, WrapLabel, pick_items, scrolled_tree
 
 _TYPE_LABELS = [bc.GACHA_TYPES[k] for k in (301, 400, 302, 200, 500)]
 _LABEL_TO_TYPE = {v: k for k, v in bc.GACHA_TYPES.items()}
@@ -50,7 +50,7 @@ class BannersTab(ttk.Frame):
         btns.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         btns.columnconfigure(2, weight=1)
         ttk.Button(btns, text="Apply to banner", command=self.apply).grid(row=0, column=0)
-        ttk.Button(btns, text="Add banner", command=self.add).grid(row=0, column=1, padx=6)
+        ttk.Button(btns, text="Create banner…", command=self.create).grid(row=0, column=1, padx=6)
         ttk.Button(btns, text="Remove banner", command=self.remove).grid(row=0, column=3)
         self.status = tk.StringVar()
         WrapLabel(self, textvariable=self.status, style="Hint.TLabel").grid(
@@ -59,28 +59,59 @@ class BannersTab(ttk.Frame):
         self._load()
 
     def _build_form(self):
+        try:
+            names = self.c.server_item_names(self.sid)
+        except Exception:                                # noqa: BLE001 - names are a convenience
+            names = {"characters": [], "weapons": [], "currencies": []}
+        self._item_opts = names["characters"] + names["weapons"]
+        self._name_by_id = dict(self._item_opts)
+        self._curr_labels = [n for _, n in names["currencies"]]
+        self._curr_id = {n: i for i, n in names["currencies"]}
+        self._id_curr = {i: n for i, n in names["currencies"]}
         form = ttk.LabelFrame(self, text="Selected banner", padding=8)
         form.grid(row=3, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
         self.f = {}
-        specs = [("comment", "Name", "entry", None),
-                 ("gachaType", "Type", "choice", _TYPE_LABELS),
-                 ("rateUpItems5", "Featured 5★ (item ids, comma-separated)", "entry", None),
-                 ("rateUpItems4", "Featured 4★ (item ids, comma-separated)", "entry", None),
-                 ("costItemId", "Wish currency (item id)", "entry", None),
-                 ("endTime", "Rotation ends (YYYY-MM-DD)", "entry", None)]
-        for r, (key, label, kind, opts) in enumerate(specs):
-            ttk.Label(form, text=label).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=2)
-            if kind == "choice":
-                var = tk.StringVar()
-                w = ttk.Combobox(form, textvariable=var, state="readonly", values=opts)
-            else:
-                var = tk.StringVar()
-                w = ttk.Entry(form, textvariable=var)
-            w.grid(row=r, column=1, sticky="ew", pady=2)
-            self.f[key] = var
-        Tooltip(form, "Item ids come from the game's avatar/weapon tables (e.g. 1052 = Raiden, "
-                      "4103 = a 5★ weapon). Leave a field unchanged to keep it.")
+        self._epick = {"rateUpItems5": [], "rateUpItems4": []}
+        self._edisp = {}
+
+        def lbl(r, t):
+            ttk.Label(form, text=t).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=2)
+        lbl(0, "Name")
+        self.f["comment"] = tk.StringVar()
+        ttk.Entry(form, textvariable=self.f["comment"]).grid(row=0, column=1, columnspan=2,
+                                                             sticky="ew", pady=2)
+        lbl(1, "Type")
+        self.f["gachaType"] = tk.StringVar()
+        ttk.Combobox(form, textvariable=self.f["gachaType"], state="readonly",
+                     values=_TYPE_LABELS).grid(row=1, column=1, columnspan=2, sticky="ew", pady=2)
+
+        def item_row(r, key, label):
+            lbl(r, label)
+            dv = tk.StringVar(value="—")
+            self._edisp[key] = dv
+            ttk.Entry(form, textvariable=dv, state="readonly").grid(row=r, column=1, sticky="ew", pady=2)
+
+            def pick():
+                sel = pick_items(self.winfo_toplevel(), f"{label} — search by name",
+                                 self._item_opts, preselected=self._epick[key])
+                if sel is not None:
+                    self._epick[key] = sel
+                    dv.set(self._names(sel))
+            ttk.Button(form, text="Pick…", command=pick, width=7).grid(row=r, column=2, padx=(6, 0))
+        item_row(2, "rateUpItems5", "Featured 5★")
+        item_row(3, "rateUpItems4", "Featured 4★")
+        lbl(4, "Wish currency")
+        self.f["costItemId"] = tk.StringVar()
+        ttk.Combobox(form, textvariable=self.f["costItemId"], state="readonly",
+                     values=self._curr_labels).grid(row=4, column=1, columnspan=2, sticky="ew", pady=2)
+        lbl(5, "Rotation ends (YYYY-MM-DD)")
+        self.f["endTime"] = tk.StringVar()
+        ttk.Entry(form, textvariable=self.f["endTime"]).grid(row=5, column=1, columnspan=2,
+                                                            sticky="ew", pady=2)
+
+    def _names(self, ids):
+        return ", ".join(self._name_by_id.get(i, str(i)) for i in ids) or "—"
 
     # ---- data ----------------------------------------------------------------
     def _load(self):
@@ -113,9 +144,11 @@ class BannersTab(ttk.Frame):
         self.current = s["id"]
         self.f["comment"].set(s["name"] if s["name"] != "(unnamed)" else "")
         self.f["gachaType"].set(bc.GACHA_TYPES.get(s["gachaType"], ""))
-        self.f["rateUpItems5"].set(", ".join(str(x) for x in s["rateUpItems5"]))
-        self.f["rateUpItems4"].set(", ".join(str(x) for x in s["rateUpItems4"]))
-        self.f["costItemId"].set("" if s["costItemId"] is None else str(s["costItemId"]))
+        self._epick["rateUpItems5"] = list(s["rateUpItems5"])
+        self._edisp["rateUpItems5"].set(self._names(s["rateUpItems5"]))
+        self._epick["rateUpItems4"] = list(s["rateUpItems4"])
+        self._edisp["rateUpItems4"].set(self._names(s["rateUpItems4"]))
+        self.f["costItemId"].set(self._id_curr.get(s["costItemId"], ""))
         self.f["endTime"].set(s["endDate"])
 
     # ---- actions -------------------------------------------------------------
@@ -123,17 +156,17 @@ class BannersTab(ttk.Frame):
         if not self.current:
             self.status.set("Pick a banner from the list first.")
             return
-        fields = {"comment": self.f["comment"].get(),
-                  "rateUpItems5": self.f["rateUpItems5"].get(),
-                  "rateUpItems4": self.f["rateUpItems4"].get(),
-                  "costItemId": self.f["costItemId"].get(),
-                  "endTime": self.f["endTime"].get()}
+        fields = {"rateUpItems5": self._epick["rateUpItems5"],
+                  "rateUpItems4": self._epick["rateUpItems4"]}
+        if self.f["comment"].get().strip():
+            fields["comment"] = self.f["comment"].get().strip()
         tlabel = self.f["gachaType"].get()
         if tlabel in _LABEL_TO_TYPE:
             fields["gachaType"] = _LABEL_TO_TYPE[tlabel]
-        # drop blanks so a cleared field doesn't wipe a value unintentionally
-        fields = {k: v for k, v in fields.items()
-                  if not (isinstance(v, str) and v.strip() == "") or k in ("rateUpItems5", "rateUpItems4")}
+        if self.f["costItemId"].get() in self._curr_id:
+            fields["costItemId"] = self._curr_id[self.f["costItemId"].get()]
+        if self.f["endTime"].get().strip():
+            fields["endTime"] = self.f["endTime"].get().strip()
         try:
             self.c.server_banner_edit(self.sid, self.current, fields)
         except (ValueError, LauncherError) as e:
@@ -142,15 +175,94 @@ class BannersTab(ttk.Frame):
         self._load()
         self.status.set(f"Saved. Restart the server to apply. ({self.current})")
 
-    def add(self):
-        tmpl = self.rows.get(self.tree.selection()[0]) if self.tree.selection() else None
-        try:
-            bid = self.c.server_banner_add(self.sid, self._file_of(tmpl))
-        except (ValueError, LauncherError) as e:
-            self.app.error("Add banner", str(e))
-            return
-        self._load()
-        self.status.set(f"Added {bid} (a copy — edit it, then restart to apply).")
+    def create(self):
+        """Guided creator: pick a type (clones an authentic template so pity/weights/pools are real),
+        and choose featured characters/weapons and currency BY NAME (no raw ids)."""
+        names = self.c.server_item_names(self.sid)
+        item_opts = names["characters"] + names["weapons"]
+        name_by_id = dict(item_opts)
+        curr = names["currencies"]
+        curr_labels = [n for _, n in curr]
+        curr_id = {n: i for i, n in curr}
+
+        top = tk.Toplevel(self)
+        top.title("Create banner")
+        top.transient(self.winfo_toplevel())
+        frm = ttk.Frame(top, padding=PAD)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        WrapLabel(frm, text="Clones an authentic template of the chosen type (real pity / weights / "
+                            "pools). Pick the featured characters or weapons by name — no item ids "
+                            "to look up. Leave a field blank to keep the template's.",
+                  style="Hint.TLabel", minwrap=440).grid(row=0, column=0, columnspan=3,
+                                                         sticky="ew", pady=(0, 8))
+        tvar = tk.StringVar(value=_TYPE_LABELS[0])
+        cvar = tk.StringVar()
+        evar = tk.StringVar()
+        curvar = tk.StringVar(value=curr_labels[0] if curr_labels else "")
+        picks = {"rateUpItems5": [], "rateUpItems4": []}
+        disp = {}
+
+        def row_label(r, text):
+            ttk.Label(frm, text=text).grid(row=r, column=0, sticky="w", padx=(0, 10), pady=2)
+        row_label(1, "Type")
+        ttk.Combobox(frm, textvariable=tvar, state="readonly", values=_TYPE_LABELS).grid(
+            row=1, column=1, columnspan=2, sticky="ew", pady=2)
+        row_label(2, "Name")
+        ttk.Entry(frm, textvariable=cvar).grid(row=2, column=1, columnspan=2, sticky="ew", pady=2)
+
+        def item_row(r, key, label):
+            row_label(r, label)
+            dv = tk.StringVar(value="(none — keeps template's)")
+            disp[key] = dv
+            ttk.Entry(frm, textvariable=dv, state="readonly").grid(row=r, column=1, sticky="ew", pady=2)
+
+            def do_pick():
+                sel = pick_items(top, f"{label} — search a character or weapon by name",
+                                 item_opts, preselected=picks[key])
+                if sel is not None:
+                    picks[key] = sel
+                    dv.set(", ".join(name_by_id.get(i, str(i)) for i in sel) or "(none)")
+            ttk.Button(frm, text="Pick…", command=do_pick, width=7).grid(row=r, column=2, padx=(6, 0))
+        item_row(3, "rateUpItems5", "Featured 5★")
+        item_row(4, "rateUpItems4", "Featured 4★")
+        row_label(5, "Wish currency")
+        ttk.Combobox(frm, textvariable=curvar, state="readonly", values=curr_labels).grid(
+            row=5, column=1, columnspan=2, sticky="ew", pady=2)
+        row_label(6, "Rotation ends (YYYY-MM-DD)")
+        ttk.Entry(frm, textvariable=evar).grid(row=6, column=1, columnspan=2, sticky="ew", pady=2)
+        st = tk.StringVar()
+        WrapLabel(frm, textvariable=st, style="Hint.TLabel").grid(
+            row=7, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        bb = ttk.Frame(frm)
+        bb.grid(row=8, column=0, columnspan=3, sticky="e", pady=(8, 0))
+
+        def do_create():
+            gt = _LABEL_TO_TYPE.get(tvar.get())
+            if gt is None:
+                st.set("Pick a banner type.")
+                return
+            fields = {}
+            if cvar.get().strip():
+                fields["comment"] = cvar.get().strip()
+            if picks["rateUpItems5"]:
+                fields["rateUpItems5"] = picks["rateUpItems5"]
+            if picks["rateUpItems4"]:
+                fields["rateUpItems4"] = picks["rateUpItems4"]
+            if curvar.get() in curr_id:
+                fields["costItemId"] = curr_id[curvar.get()]
+            if evar.get().strip():
+                fields["endTime"] = evar.get().strip()
+            try:
+                bid = self.c.server_banner_create(self.sid, gt, fields)
+            except (ValueError, LauncherError) as e:
+                st.set(str(e))
+                return
+            top.destroy()
+            self._load()
+            self.status.set(f"Created a {tvar.get()} banner ({bid}) — restart the server to apply.")
+        ttk.Button(bb, text="Create", command=do_create).pack(side="right")
+        ttk.Button(bb, text="Cancel", command=top.destroy).pack(side="right", padx=(0, 6))
 
     def remove(self):
         if not self.current:

@@ -357,6 +357,33 @@ class Controller:
             common.log("update: nothing installed to update yet")
         return results
 
+    def check_launcher_update(self):
+        """Check the GI-PS-Launcher forgejo 'latest release' against this build. Returns
+        {current, latest, newer, url, notes}; newer=False with an 'error' on any failure (offline,
+        rate-limited, etc.) so the caller can stay quiet."""
+        import json
+
+        from . import __version__
+        api = "https://git.wyrd.games/api/v1/repos/oroborius/GI-PS-Launcher/releases/latest"
+        rels = "https://git.wyrd.games/oroborius/GI-PS-Launcher/releases"
+        try:
+            with common.http_open(api, timeout=15) as r:
+                rel = json.load(r)
+        except Exception as e:                       # offline / API down — never fail the update
+            return {"current": __version__, "latest": None, "newer": False,
+                    "url": rels, "error": str(e)}
+        tag = (rel.get("tag_name") or "").lstrip("vV")
+        newer = bool(tag) and common.version_key(tag) > common.version_key(__version__)
+        return {"current": __version__, "latest": tag or None, "newer": newer,
+                "url": rel.get("html_url") or rels, "notes": (rel.get("body") or "").strip()}
+
+    def gui_update(self):
+        """Backend for the launcher's Update button: pull the latest patches + rebuild hosted
+        servers (update_all), THEN check whether a newer launcher release exists. Returns
+        {"results": [(pid, outcome)...], "launcher": {...}}."""
+        results = self.update_all()
+        return {"results": results, "launcher": self.check_launcher_update()}
+
     def patch_remove(self, pid):
         from . import library, profiles
         profiles.remove_source(self.st, pid, library.all_game_dirs(self.st))
@@ -652,6 +679,17 @@ class Controller:
         self.st.put_server(sid, rec)
         log(f"local server {sid}: config overrides cleared (restart to apply)")
 
+    def server_config_official_defaults(self, sid):
+        """Set this server to the official Genshin 7.0.0 defaults (as per-server overrides)."""
+        from . import serverconfig
+        rec = self.st.get_server(sid)
+        edits = {p: v for p, v in serverconfig.official_defaults().items()}
+        rec["config_overrides"] = serverconfig.apply_edits(rec.get("config_overrides"), edits)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: set {len(edits)} setting(s) to official 7.0.0 defaults "
+            f"(restart to apply)")
+        return rec["config_overrides"]
+
     def server_config_export(self, sid, path, name=None):
         """Write this server's config overrides to a portable .gipsprofile file."""
         import json
@@ -731,6 +769,22 @@ class Controller:
         sdir = localservers.server_dir(self.st, sid)
         bid = bannerconfig.add_banner(sdir, template_file)
         log(f"local server {sid}: added banner {bid} (restart to apply)")
+        return bid
+
+    def server_item_names(self, sid):
+        """{characters, weapons, currencies} as [(id, name)...] for the banner item pickers, read from
+        the server's GM Handbook so the names are correct for this build's version."""
+        from . import itemnames, localservers
+        return itemnames.load_names(localservers.server_dir(self.st, sid))
+
+    def server_banner_create(self, sid, gacha_type, fields):
+        """Create a new banner of `gacha_type` from an authentic template of that type (real pity /
+        weights / pools preserved), with the given name/featured items/currency/end date. Returns id."""
+        from . import bannerconfig, localservers
+        sdir = localservers.server_dir(self.st, sid)
+        bid = bannerconfig.create_banner(sdir, gacha_type, fields)
+        log(f"local server {sid}: created {bannerconfig.GACHA_TYPES.get(int(gacha_type), gacha_type)} "
+            f"banner {bid} (restart to apply)")
         return bid
 
     def server_banner_remove(self, sid, banner_id):

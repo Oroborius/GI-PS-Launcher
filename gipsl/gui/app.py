@@ -328,13 +328,20 @@ class App:
             return
         def done(j):
             self.refresh_all()
-            if getattr(j, "ok", True):
-                res = getattr(j, "result", None)
-                if isinstance(res, list):
-                    self.info("Update", "\n".join(f"{p}: {o}" for p, o in res))
-                else:
-                    self.info("Update", "Update finished - see the job log for details.")
-        self.start_job("update", self.c.update_all, locks=("update",), on_done=done)
+            if not getattr(j, "ok", True):
+                return
+            res = getattr(j, "result", None)
+            rlist = res.get("results") if isinstance(res, dict) else res
+            lu = res.get("launcher") if isinstance(res, dict) else None
+            lines = ["\n".join(f"{p}: {o}" for p, o in rlist) if isinstance(rlist, list)
+                     else "Update finished - see the job log for details."]
+            if lu and lu.get("newer"):
+                lines.append(f"\n↻ A newer launcher is available: v{lu['current']} → "
+                             f"v{lu['latest']}.\nDownload it from:\n{lu['url']}")
+            elif lu and lu.get("latest"):
+                lines.append(f"\nLauncher is up to date (v{lu['current']}).")
+            self.info("Update", "\n".join(lines))
+        self.start_job("update", self.c.gui_update, locks=("update",), on_done=done)
 
     def cancel_jobs(self):
         for j, _ in self.jobs:
