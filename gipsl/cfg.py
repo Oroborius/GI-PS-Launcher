@@ -481,13 +481,26 @@ def load_patch_cfg(path, text=None):
     if cp.has_section("server"):
         s = cp["server"]
         check_keys(s, ("repo", "ref", "resources_repo", "resources_ref", "resources_dir",
-                       "java", "build", "artifact", "mongo_port", "config_set"),
-                   ("repo", "ref", "artifact"), where)   # artifact: what run-server starts
+                       "java", "build", "artifact", "mongo_port", "config_set", "run", "stop"),
+                   ("repo", "ref"), where)
+        run, stop = ([line.strip() for line in s.get(key, "").splitlines() if line.strip()]
+                     for key in ("run", "stop"))
+        if "run" in s and not run:
+            die(f"{where}: [server] run must contain a command")
+        if "stop" in s and (not run or not stop):
+            die(f"{where}: [server] stop needs run and must contain a command")
+        if any("\0" in command for command in run + stop):
+            die(f"{where}: [server] run/stop contains a NUL character")
+        if run and s.get("config_set", "").strip():
+            die(f"{where}: [server] config_set is only supported for Java servers")
+        if not run and not s.get("artifact", "").strip():
+            die(f"{where}: [server] is missing: artifact")
         srv = {"repo": check_git_url(s["repo"], f"{where} [server] repo"),
                "ref": check_ref(s["ref"].strip(), f"{where} [server] ref"),
                "resources_repo": None, "resources_ref": None, "resources_dir": None,
                "java": None, "build": check_commands(s.get("build"), f"{where} [server] build"),
-               "artifact": None, "mongo_port": 27017,
+               "artifact": None, "mongo_port": None if run else 27017,
+               "run": run, "stop": stop,
                "config_set": parse_config_set(s.get("config_set", ""), f"{where} [server]")}
         if s.get("mongo_port", "").strip():
             mp = s["mongo_port"].strip()
@@ -503,11 +516,11 @@ def load_patch_cfg(path, text=None):
                                              f"{where} [server] resources_dir")
         elif s.get("resources_ref", "").strip() or s.get("resources_dir", "").strip():
             die(f"{where}: resources_ref/resources_dir need resources_repo")
-        if s.get("java", "").strip():
+        if not run and s.get("java", "").strip():
             if not s["java"].strip().isdigit():
                 die(f"{where}: [server] java must be a major version number")
             srv["java"] = int(s["java"])
-        if s.get("artifact", "").strip():
+        if not run:
             srv["artifact"] = check_rel(s["artifact"].strip(), f"{where} [server] artifact")
         cfg["server"] = srv
     for plat in ("windows", "linux"):

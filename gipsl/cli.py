@@ -2,7 +2,7 @@
 not available. Run `gi-ps-launcher.py <subcommand> -h` for details."""
 import argparse, os, subprocess, sys
 
-from .common import (PACKER_ID, VERSION_RE, LauncherError, die, log, parse_audio)
+from .common import (PACKER_ID, VERSION_RE, LauncherError, ResourceLock, die, log, parse_audio)
 from .pack import PackError, parse_level, parse_size
 
 EPILOG = """\
@@ -305,7 +305,7 @@ def cmd_server(a):
         from .server import server_listen, stop_server
         spec = localservers.server_spec(st, _pick_server(st, a.target))
         stop_server(spec["logs"], os.path.join(spec["logs"], "run-server.pid"),
-                    server_listen(spec["dir"], st["listen"]), a.wait)
+                    None if spec.get("run") else server_listen(spec["dir"], st["listen"]), a.wait)
     elif act == "cmd":
         from .server import send_console
         if not a.target or not a.command:
@@ -401,7 +401,8 @@ def cmd_run_server(a):
     os.makedirs(logs, exist_ok=True)
     pidf = os.path.join(logs, "run-server.pid")
     if a.stop:
-        stop_server(logs, pidf, server_listen(spec["dir"], st["listen"]), a.wait)
+        listen = None if spec.get("run") else server_listen(spec["dir"], st["listen"])
+        stop_server(logs, pidf, listen, a.wait)
         return
     if server_status(logs)["running"]:
         log(f"local server {sid} is already running")
@@ -410,7 +411,11 @@ def cmd_run_server(a):
         from .launch import start_local_server
         start_local_server(st, sid, a.wait)
         return
-    serve(spec, pidf)
+    if spec.get("run"):
+        with ResourceLock(st.server_home(sid), "running a server", "local server"):
+            serve(spec, pidf)
+    else:
+        serve(spec, pidf)
 
 
 def cmd_server_cmd(a):

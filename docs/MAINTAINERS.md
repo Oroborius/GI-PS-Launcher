@@ -165,21 +165,61 @@ listens, and 8088 is the address the patched client uses.
 
 ### `[server]` (optional)
 
-This section describes how to fetch and build your server. It is used by **Build local
-server**, and also when `[patch:*]` takes files from `server:` or uses `{server}`.
+This section describes how to fetch, build, start, and stop your server. It is also used
+when `[patch:*]` takes files from `server:` or uses `{server}`.
 
 | Key | Required | Value |
 |---|---|---|
 | `repo` | yes | Git URL of the server: `https://…`, `file://…` or an existing local directory. SSH and plain `http://` are refused. Git runs without credential prompts, so the repo must be readable anonymously. |
 | `ref` | yes | Branch, tag or commit SHA. **Use a full commit SHA** so that builds can be reproduced. A branch is fetched again at every build, so users get whatever the branch holds that day. If a host does not serve a commit by its id, the launcher falls back to fetching every branch and tag. |
-| `artifact` | yes | Path of the server jar after the build, relative to the server checkout, e.g. `LunaGC-7.0.jar`. The build fails if this file is missing. |
+| `artifact` | without `run` | Path of the server jar after the build, relative to the server checkout, e.g. `LunaGC-7.0.jar`. The Java build fails if this file is missing. |
 | `resources_repo` | no | Git URL of a separate resources repo. It is fetched into the server checkout *before* the build steps run. The same URL rules apply. |
 | `resources_ref` | no, needs `resources_repo` | Ref of the resources repo. The default is its `HEAD`. Pin a SHA. |
 | `resources_dir` | no, needs `resources_repo` | Where the resources go inside the server checkout. The default is `resources`. It must not already exist with content in your server repo. |
-| `java` | no | The **major** Java version, e.g. `21` or `25`. When `java` and `build` are both set, the launcher makes sure a JDK of that version is installed before it builds, and offers to install one if not. The version is also used when the server starts. |
+| `java` | no | The minimum Java major version, e.g. `21` or `25`. For a Java server with build commands, the launcher checks for a compatible JDK and offers to install one if needed. It also checks the version at startup. Ignored when `run` is set. |
 | `build` | no | Build commands, one per line. They run in the server checkout. See *Build steps*. |
-| `mongo_port` | no | The MongoDB port for a server the launcher builds. The default is `27017`. If the port is busy, the next free port up to `+19` is used, and the launcher remembers it. |
-| `config_set` | no | Settings written into the server's `config.json` at every start. See below. |
+| `run` | no | Foreground shell commands to start the server. When omitted, the launcher runs the Java jar. The launcher ignores `artifact` and skips Java checks when `run` is set. |
+| `stop` | no, needs `run` | Shell commands that ask the stack to shut down cleanly. The launcher terminates the run process tree if it is still running. Omitting `stop` goes straight to process termination. |
+| `mongo_port` | no | Java servers default to `27017` and can fall back to the next free port up to `+19`. With `run`, managed MongoDB is opt-in and uses the specified port. The stack must configure its own connection to it. |
+| `config_set` | no | Java only. Settings written into the server's `config.json` at every start. A nonempty value is rejected with `run`. |
+
+`run` and `stop` run in the checkout using the host shell (`sh` on Linux and
+`cmd.exe` on Windows). Enter one command per line and indent continuation lines. The
+launcher joins the commands with `&&` and passes them to the shell without launcher
+placeholder expansion. The last `run` command should stay in the foreground for the
+lifetime of the stack. Commands get closed stdin. Background output goes to
+`server.log`, and foreground output goes to the terminal. **Start** waits for the
+supervisor to spawn the command. For game launches that start the server first, the
+stack must also open the launcher's configured local dispatch address.
+
+#### Rust / Cargo
+
+```ini
+[server]
+repo = https://example.com/my-rust-server.git
+ref = v1.0.0
+build = cargo build --release --locked
+run = cargo run --release --locked --bin my-server
+```
+
+Install the Rust toolchain and any native build dependencies before building. On
+shutdown, the launcher terminates the foreground process tree. A stack can set
+`stop` to call its own shutdown script if it needs extra cleanup.
+
+#### Docker Compose
+
+```ini
+[server]
+repo = https://example.com/my-compose-server.git
+ref = v1.0.0
+build = docker compose build
+run = docker compose up
+stop = docker compose down
+```
+
+Install Docker and the Compose plugin and ensure the launcher account can access
+the Docker daemon. Publish the ports the client needs. Use named volumes or bind
+mounts outside the checkout for data that must survive a rebuild.
 
 Git LFS works. If your server or resources repo routes files through LFS in
 `.gitattributes`, the launcher runs `git lfs pull` and fails if any pointer file is left.
@@ -409,10 +449,11 @@ re-run a step by hand, or whose build was interrupted part way.
    installed:
    1. It fetches `[server] repo@ref` into a fresh checkout, and then the resources.
    2. It runs `[server] build`.
-   3. It checks that `artifact` exists.
-   4. A rebuild happens in place, and the server's **`config.json` is kept**: it is copied
-      aside and put back. The **database is kept**: MongoDB data lives in the server's home,
-      outside the checkout.
+   3. For Java servers, it checks that `artifact` exists. For stacks using `run`, it
+      records the commands after a successful build.
+   4. A rebuild replaces the checkout. For Java servers, the launcher's build copies
+      `config.json` aside and restores it. Launcher-managed MongoDB data lives in
+      the server's home outside the checkout.
 
    An *existing* server, one added by path, is never rebuilt.
 
@@ -923,7 +964,7 @@ verifies `pkg_version` and the content hash.
 | `sha256 has 1 entries for 2 files (use '-' to skip one)` | The `sha256` list doesn't match `files`. Separate entries with commas. |
 | `server:/{server} used but there is no [server] section` | Add a `[server]` section, or use `repo:`. |
 | `[server] repo: only https://, file:// or a local path are allowed` | An SSH or plain-http git URL. |
-| `[server] is missing: artifact` | `repo`, `ref` and `artifact` are required. |
+| `[server] is missing: artifact` | Set `artifact` for Java startup, or supply a foreground `run` command. |
 | `config_set: value for account.autoCreate is not JSON: 'yes'` | Use `true`, or a string in quotes: `"…"`. |
 | `resources_ref/resources_dir need resources_repo` | Set `resources_repo` too. |
 | `runner_url needs a valid runner_sha256 (downloads are always verified)` | A sha256 is missing or malformed. |

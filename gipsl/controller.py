@@ -617,7 +617,7 @@ class Controller:
         spec = localservers.server_spec(self.st, sid)
         logs = spec["logs"]
         stop_server(logs, os.path.join(logs, "run-server.pid"),
-                    server_listen(spec["dir"], self.st["listen"]), wait)
+                    None if spec.get("run") else server_listen(spec["dir"], self.st["listen"]), wait)
 
     def send_command(self, sid, cmd):
         from .server import send_console

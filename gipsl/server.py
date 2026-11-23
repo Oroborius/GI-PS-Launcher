@@ -1,11 +1,12 @@
-"""Local server supervisor (per local server): Java check, project-local MongoDB, config.json edits
-(config_set), the server process with a stdin pipe that stays open (no "EOF detected" spam),
-a console channel (127.0.0.1 TCP + token file; works on Windows too), graceful stop via a stop
-file, and the stale-pid-safe stop logic."""
+"""Local server supervision for foreground shell commands and Java jars.
+
+Both use PID and stop files. Java servers also get config.json edits and a console
+channel connected to a persistent stdin pipe.
+"""
 import json, os, platform, re, secrets, shutil, signal, socket, subprocess, sys, threading, time
 from .common import (CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, popen_hidden, run_hidden)
 
-from .common import contained, die, log, port_up, self_cmd, wait_port
+from .common import contained, die, kill_tree_windows, log, popen_flags, port_up, self_cmd, wait_port
 from .steps import java_major
 
 CONSOLE_FILE = "console.json"
@@ -110,7 +111,7 @@ def server_pid_ok(pid, token, listen):
         return False
     start, cmd = proc_identity(pid)
     if start is None:
-        return port_up(listen)
+        return bool(listen) and port_up(listen)
     if token and start != token:
         return False
     return "run-server" in cmd and ("gi-ps-launcher" in cmd or "gipsl" in cmd)
@@ -197,8 +198,34 @@ def stop_mongo(p, port):
         "shutdown); it recovers from its journal on the next start")
 
 
-def stop_proc(p, stdin_cmd=None, grace=15):
-    if p is None or p.poll() is not None:
+def stop_proc(p, stdin_cmd=None, grace=15, process_group=False):
+    if p is None:
+        return
+    if process_group and os.name != "nt":
+        # The shell can exit before the foreground command it started.
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        end = time.monotonic() + 10
+        while True:
+            p.poll()
+            try:
+                os.killpg(p.pid, 0)
+            except ProcessLookupError:
+                return
+            if time.monotonic() >= end:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
+                return
+            time.sleep(0.1)
+    if process_group and p.poll() is None:
+        kill_tree_windows(p.pid)
+
+    if p.poll() is not None:
         return
     if stdin_cmd and p.stdin:
         try:
@@ -231,15 +258,18 @@ def ensure_mongo(spec):
             f"--mongo-dbpath DIR`); the launcher never starts an empty database for it on its own")
     pidf = os.path.join(mdir, "mongod.pid")
     pid, port = read_pidfile(pidf)
-    if pid and port and pid_alive(pid) and port_up(f"127.0.0.1:{port}"):
+    if pid and port and (not spec.get("run") or port == base) \
+            and pid_alive(pid) and port_up(f"127.0.0.1:{port}"):
         log(f"MongoDB already running (pid {pid}, port {port})")
         return port, None
     mongod = shutil.which("mongod")
     if not mongod:
-        die(f"MongoDB is required by LunaGC but `mongod` was not found — {MONGO_HINT}")
-    port = next((p for p in range(base, base + 20) if not port_up(f"127.0.0.1:{p}", 0.3)), None)
+        required_by = "the stack" if spec.get("run") else "LunaGC"
+        die(f"MongoDB is required by {required_by} but `mongod` was not found — {MONGO_HINT}")
+    last = base if spec.get("run") else base + 19
+    port = next((p for p in range(base, last + 1) if not port_up(f"127.0.0.1:{p}", 0.3)), None)
     if port is None:
-        die(f"no free port for MongoDB in {base}-{base + 19}")
+        die(f"no free port for MongoDB in {base}-{last}")
     if port != base:
         log(f"port {base} is busy -> MongoDB on {port}")
     os.makedirs(os.path.join(mdir, "data"), exist_ok=True)
@@ -364,11 +394,15 @@ def spawn_detached(args, logf, env=None):
 
 
 def stop_server(logs, pidf, listen, wait):
-    """Graceful on both OSes: drop a stop file that serve() polls (it then sends `stop` to the
-    server console and shuts MongoDB down); signal/taskkill only if that times out."""
+    """Request a clean shutdown through the stop file, with a verified PID for forced stop."""
     pid, token = read_server_pidfile(pidf)
     stopf = os.path.join(logs, SERVER_STOP)
-    if not server_pid_ok(pid, token, listen):
+    verified = server_pid_ok(pid, token, listen)
+    # With no process introspection or dispatch probe, the stop file is safe;
+    # signalling a PID that we cannot verify is not.
+    can_request = verified or (listen is None and pid and pid_alive(pid)
+                               and proc_identity(pid)[0] is None)
+    if not can_request:
         if pid:
             log(f"{pidf} is stale (pid {pid} is not this server's run-server) — removing it")
             for f in (pidf, stopf):
@@ -385,17 +419,16 @@ def stop_server(logs, pidf, listen, wait):
     if wait_exit(pid, secs):
         log("server stopped")
         return
-    log(f"server (pid {pid}) did not stop in {secs}s — terminating it")
-    if kill_pid(pid) and wait_exit(pid, 20):
-        log("server terminated (not a clean stop: check MongoDB on the next start)")
-        try:
-            os.remove(stopf)
-        except OSError:
-            pass
-        return
+    if verified and server_pid_ok(pid, token, listen):
+        log(f"server (pid {pid}) did not stop in {secs}s — terminating it")
+        if kill_pid(pid) and wait_exit(pid, 20):
+            log("server terminated (forced stop)")
+            try:
+                os.remove(stopf)
+            except OSError:
+                pass
+            return
     die(f"could not stop pid {pid} — stop it yourself (it is still running)")
-
-
 
 
 # ================================================================= console channel
@@ -501,9 +534,7 @@ def server_status(logs):
 
 
 # ================================================================= supervisor
-def serve(spec, pidf):
-    """Foreground supervisor. spec: {dir, artifact, java, mongo_port, config_set, logs,
-    mongo_dir, on_mongo_port}."""
+def _java_command(spec):
     sdir = spec["dir"]
     need = spec.get("java")
     java = shutil.which("java")
@@ -525,7 +556,43 @@ def serve(spec, pidf):
         jflags.append("--enable-native-access=ALL-UNNAMED")
     if (jm or 0) >= 23:
         jflags.append("--sun-misc-unsafe-memory-access=allow")
-    config_set = [(p, v) for p, v in spec.get("config_set") or []]
+    return [java, *jflags, "-jar", jar]
+
+
+def _shell_server(commands, cwd):
+    command = " && ".join(commands)
+    log(f"server$ {command} (in {cwd})")
+    return popen_hidden(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, **popen_flags())
+
+
+def _stop_stack(p, spec):
+    if p is None:
+        return
+    try:
+        if spec.get("stop"):
+            stopper = _shell_server(spec["stop"], spec["dir"])
+            try:
+                code = stopper.wait(30)
+                if code:
+                    log(f"server stop command exited (code {code})")
+            except subprocess.TimeoutExpired:
+                log("server stop command timed out")
+                stop_proc(stopper, process_group=True)
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+    except OSError as exc:
+        log(f"server stop command failed: {exc}")
+    finally:
+        stop_proc(p, process_group=True)
+
+
+def serve(spec, pidf):
+    """Supervise a foreground server command or a Java server jar."""
+    sdir = spec["dir"]
+    run = spec.get("run")
+    java_cmd = None if run else _java_command(spec)
     if os.name != "nt" and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _sigterm)
     logs = spec["logs"]
@@ -535,7 +602,8 @@ def serve(spec, pidf):
         os.remove(stopf)                         # a leftover must not stop this run
     except OSError:
         pass
-    write_server_pidfile(pidf)
+    if not run:
+        write_server_pidfile(pidf)
     mongo = mport = console = None
     jp = [None]
     wlock = threading.Lock()
@@ -552,41 +620,47 @@ def serve(spec, pidf):
             except OSError:
                 return False
     try:
-        mport, mongo = ensure_mongo(spec)
-        cfgjson = os.path.join(sdir, "config.json")
-        if not os.path.isfile(cfgjson) and not spec.get("external"):
-            log("first start: letting the server write its default config.json")
-            gen = popen_hidden([java, *jflags, "-jar", jar], cwd=sdir, stdin=subprocess.PIPE,
-                                   **bg_flags())
-            end = time.monotonic() + 120
-            while time.monotonic() < end and gen.poll() is None and not os.path.isfile(cfgjson) \
-                    and not os.path.exists(stopf):
-                time.sleep(0.5)
-            time.sleep(2)
-            stop_proc(gen, b"stop\n", 10)
-            if not os.path.isfile(cfgjson):
-                die(f"the server did not create {cfgjson}")
-        if spec.get("external"):
-            if mport != spec.get("mongo_port"):
-                die(f"MongoDB came up on {mport}, but {cfgjson} expects {spec.get('mongo_port')} — "
-                    f"free that port (an existing server's config.json is never rewritten)")
-            log(f"existing server: {cfgjson} used as it is")
+        if run:
+            if spec.get("mongo_port"):
+                mport, mongo = ensure_mongo(spec)
+            jp[0] = _shell_server(run, sdir)
+            write_server_pidfile(pidf)
         else:
-            apply_server_config(cfgjson, mport, config_set)
-        jargs = ["-debugall"] if os.environ.get("GIPSL_SERVER_DEBUG") else []   # verbose server log
-        log(f"server$ {java} {' '.join(jflags)} -jar {jar} {' '.join(jargs)}  "
-            f"(in {sdir}; stop: Ctrl+C / run-server --stop)")
-        # stdin is a pipe we keep open and never close: the LunaGC console spams "EOF
-        # detected" when its stdin hits EOF (e.g. /dev/null or a closed terminal)
-        jp[0] = popen_hidden([java, *jflags, "-jar", jar, *jargs], cwd=sdir, stdin=subprocess.PIPE,
+            mport, mongo = ensure_mongo(spec)
+            cfgjson = os.path.join(sdir, "config.json")
+            if not os.path.isfile(cfgjson) and not spec.get("external"):
+                log("first start: letting the server write its default config.json")
+                gen = popen_hidden(java_cmd, cwd=sdir, stdin=subprocess.PIPE,
+                                   **bg_flags())
+                end = time.monotonic() + 120
+                while time.monotonic() < end and gen.poll() is None and not os.path.isfile(cfgjson) \
+                        and not os.path.exists(stopf):
+                    time.sleep(0.5)
+                time.sleep(2)
+                stop_proc(gen, b"stop\n", 10)
+                if not os.path.isfile(cfgjson):
+                    die(f"the server did not create {cfgjson}")
+            if spec.get("external"):
+                if mport != spec.get("mongo_port"):
+                    die(f"MongoDB came up on {mport}, but {cfgjson} expects {spec.get('mongo_port')} — "
+                        f"free that port (an existing server's config.json is never rewritten)")
+                log(f"existing server: {cfgjson} used as it is")
+            else:
+                apply_server_config(cfgjson, mport, spec.get("config_set") or [])
+            jargs = ["-debugall"] if os.environ.get("GIPSL_SERVER_DEBUG") else []   # verbose server log
+            log(f"server$ {' '.join(java_cmd + jargs)}  "
+                f"(in {sdir}; stop: Ctrl+C / run-server --stop)")
+            # stdin is a pipe we keep open and never close: the LunaGC console spams "EOF
+            # detected" when its stdin hits EOF (e.g. /dev/null or a closed terminal)
+            jp[0] = popen_hidden(java_cmd + jargs, cwd=sdir, stdin=subprocess.PIPE,
                                  **bg_flags())
-        console = ConsoleServer(logs, write)
-        if sys.stdin is not None and sys.stdin.isatty():
-            def fwd():                           # foreground: the terminal is the console
-                for line in sys.stdin:
-                    if line.strip():
-                        write(line.strip())
-            threading.Thread(target=fwd, daemon=True).start()
+            console = ConsoleServer(logs, write)
+            if sys.stdin is not None and sys.stdin.isatty():
+                def fwd():                           # foreground: the terminal is the console
+                    for line in sys.stdin:
+                        if line.strip():
+                            write(line.strip())
+                threading.Thread(target=fwd, daemon=True).start()
         while jp[0].poll() is None:
             if os.path.exists(stopf):
                 log("stop requested (run-server --stop)")
@@ -599,8 +673,11 @@ def serve(spec, pidf):
     finally:
         if console:
             console.close()
-        with wlock:
-            stop_proc(jp[0], b"stop\n", grace=50)   # SB-08: let the shutdown hook finish saving
+        if run:
+            _stop_stack(jp[0], spec)
+        else:
+            with wlock:
+                stop_proc(jp[0], b"stop\n", grace=50)   # SB-08: let the shutdown hook finish saving
         if mongo is not None:
             stop_mongo(mongo, mport)
             try:
