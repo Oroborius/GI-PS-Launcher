@@ -136,6 +136,23 @@ with open(noart, "w") as fh:
 check("#7 cfg with artifact loads", not dies(cfg.load_patch_cfg, REPO_CFG))
 check("#7 [server] without artifact refused at load", dies(cfg.load_patch_cfg, noart))
 
+generic = txt.replace("[server]", "[server]\nrun = cargo run\nstop = cleanup")
+generic = generic.split("config_set =", 1)[0] + "[patch:windows]" + generic.split("[patch:windows]", 1)[1]
+generic = generic.replace("java = 25", "java = unused").replace(
+    "artifact = LunaGC-7.0.jar", "artifact = unused")
+gs = cfg.load_patch_cfg(REPO_CFG, text=generic)["server"]
+check("generic cfg ignores Java-only artifact and Java version and defaults MongoDB off",
+      gs["run"] == ["cargo run"] and gs["stop"] == ["cleanup"]
+      and gs["java"] is None and gs["artifact"] is None and gs["mongo_port"] is None)
+check("generic cfg accepts an explicit MongoDB port",
+      cfg.load_patch_cfg(REPO_CFG, text=generic.replace(
+          "[server]", "[server]\nmongo_port = 28017"))["server"]["mongo_port"] == 28017)
+check("generic cfg rejects blank run and Java-only config_set",
+      dies(cfg.load_patch_cfg, REPO_CFG, text=generic.replace("run = cargo run", "run ="))
+      and dies(cfg.load_patch_cfg, REPO_CFG, text=txt.replace("[server]", "[server]\nrun = cargo run")))
+check("cfg rejects stop without run",
+      dies(cfg.load_patch_cfg, REPO_CFG, text=txt.replace("[server]", "[server]\nstop = cleanup")))
+
 # ---------- #8 default install dir + prefix marker
 home = os.path.realpath(os.path.expanduser("~"))
 check("#8 ~/7.0.0 -> ~/7.0.0-launcher", common.default_install_dir(os.path.join(home, "7.0.0"))
