@@ -192,16 +192,24 @@ def regions_customized(sdir):
                for r in regs if isinstance(r, dict))
 
 
+def _built_checkout_exists(rec, directory):
+    if rec.get("run"):
+        return os.path.isdir(directory) and rec.get("status") == "ready"
+    return os.path.isfile(os.path.join(directory, rec.get("artifact") or "-"))
+
+
 def refresh(settings, sid):
     """Re-check the server's directory; updates and returns the record (status ready /
     incomplete / not built)."""
     rec = settings.get_server(sid)
     d = server_dir(settings, sid)
-    if rec.get("kind") == "built" and not os.path.isfile(os.path.join(d, rec.get("artifact") or "-")):
+    if rec.get("kind") == "built" and not _built_checkout_exists(rec, d):
         if rec.get("status") == "build failed":
             status, problems = "build failed", rec.get("problems") or ["build failed"]
         else:
             status, problems = "not built", ["not built yet (Build)"]
+    elif rec.get("run"):
+        status, problems = "ready", []
     else:
         problems, _ = check_dir(d, rec.get("artifact"), check_java=False)
         if rec.get("kind") == "built":       # writes its config.json on first start
@@ -328,7 +336,11 @@ def build_plan(srv, values, osname, keep):
         L.append(f"java      : {srv['java']}+")
     for c in srv.get("build") or []:
         L.append(f"  server build (in {values['server']}):  {fill(c, values, osname)}")
-    L.append(f"  expects  : {srv['artifact']}")
+    if srv.get("run"):
+        L.extend(f"  server run:  {command}" for command in srv["run"])
+        L.extend(f"  server stop: {command}" for command in srv.get("stop") or [])
+    else:
+        L.append(f"  expects  : {srv['artifact']}")
     for path, val in srv.get("config_set") or []:
         L.append(f"  config.json: {'.'.join(path)} = {json.dumps(val)} (applied at server start)")
     if keep:
@@ -387,6 +399,7 @@ def _build_server(settings, source, name, yes, sid, osname, game, version, stack
                                   "kind": "built", "home": os.path.join("servers", sid),
                                   "dir": None, "artifact": srv["artifact"], "java": srv.get("java"),
                                   "mongo_port": srv.get("mongo_port"), "config_set": [],
+                                  "run": srv.get("run"), "stop": srv.get("stop"),
                                   "commit": None, "source": source, "added": time.time(),
                                   "status": "not built", "problems": ["not built yet (Build)"]})
     home = settings.server_home(sid)
@@ -396,8 +409,8 @@ def _build_server(settings, source, name, yes, sid, osname, game, version, stack
     except BaseException as e:
         try:
             rec = settings.get_server(sid)
-            if rec.get("status") != "ready" or not os.path.isfile(
-                    os.path.join(server_dir(settings, sid), rec.get("artifact") or "-")):
+            if rec.get("status") != "ready" or not _built_checkout_exists(
+                    rec, server_dir(settings, sid)):
                 rec.update(status="build failed",
                            problems=[("cancelled" if str(e) == "cancelled" else
                                       "build failed: " + str(e).splitlines()[0][:200])
@@ -414,7 +427,7 @@ def _build_locked(settings, source, srv, sid, old, home, osname, yes):
     prepo = profiles.pdir(settings, source, "repo")
     values = {"server": target, "install": home, "stage": os.path.join(home, "stage"),
               "repo": prepo, "game": "", "tools": profiles.pdir(settings, source, "tools")}
-    keep = os.path.isfile(os.path.join(target, "config.json"))
+    keep = not srv.get("run") and os.path.isfile(os.path.join(target, "config.json"))
     from .deps import ensure
     need = []
     if srv.get("java") and srv.get("build"):
@@ -487,6 +500,10 @@ def _build_steps(settings, source, srv, sid, home, target, values, osname, keep,
         import shutil
         shutil.copy2(os.path.join(target, "config.json"), keep_cfg)
     bp.start("server", f"{srv['repo']} @ {srv['ref']}")
+    rec = settings.get_server(sid)
+    if rec.get("run") and rec.get("status") == "ready":
+        rec.update(status="not built")
+        settings.put_server(sid, rec)
     remove_or_die(target, f"the old server checkout {target}")
     log(f"fetching server {srv['repo']} @ {srv['ref']}")
     scommit = git_fetch(srv["repo"], srv["ref"], target, "server")
@@ -501,19 +518,23 @@ def _build_steps(settings, source, srv, sid, home, target, values, osname, keep,
         git_fetch(srv["resources_repo"], srv.get("resources_ref"), rdir, "resources")
     os.makedirs(values["stage"], exist_ok=True)
     run_steps(srv.get("build") or [], target, values, osname, "server")
-    bp.start("finish", "checking the artifact")
+    bp.start("finish", "finishing the build" if srv.get("run") else "checking the artifact")
     rmtree(values["stage"])
-    art = contained(target, srv["artifact"], "artifact")
-    if not os.path.isfile(art):
-        die(f"server build did not produce {art}")
+    if not srv.get("run"):
+        art = contained(target, srv["artifact"], "artifact")
+        if not os.path.isfile(art):
+            die(f"server build did not produce {art}")
     if keep_cfg:
         import shutil
         shutil.copy2(keep_cfg, os.path.join(target, "config.json"))
         os.remove(keep_cfg)
         log("kept the server's existing config.json")
     rec = settings.get_server(sid)
+    mongo_port = srv.get("mongo_port")
+    if not srv.get("run") and not rec.get("run"):
+        mongo_port = rec.get("mongo_port") or mongo_port
     rec.update(artifact=srv["artifact"], java=srv.get("java"), commit=scommit,
-               mongo_port=rec.get("mongo_port") or srv.get("mongo_port"),
+               run=srv.get("run"), stop=srv.get("stop"), mongo_port=mongo_port,
                config_set=[[list(p), v] for p, v in srv.get("config_set") or []],
                source=source, status="ready", problems=[], built=time.time(), last_error=None)
     settings.put_server(sid, rec)
@@ -589,6 +610,13 @@ def server_spec(settings, sid):
         r["mongo_port"] = port
         settings.put_server(sid, r)
         log(f"MongoDB port {port} saved to local server {sid}")
+    if rec.get("run"):
+        directory = server_dir(settings, sid)
+        if not _built_checkout_exists(rec, directory):
+            die(f"local server {sid!r} needs a successful build")
+        return {"dir": directory, "run": rec["run"], "stop": rec.get("stop"),
+                "mongo_port": rec.get("mongo_port"), "logs": logs, "mongo_dir": mongo_dir}
+
     # Settings from the linked patch source's current patcher.cfg win over the copy taken at build
     # time, so `patch-source update` alone delivers new config_set lines (e.g. account.autoCreate).
     config_set = rec.get("config_set") or []

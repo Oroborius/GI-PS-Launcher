@@ -484,3 +484,78 @@ try:
     ps_.terminate(); ps_.wait(10)
 finally:
     os.environ["PATH"] = savedpath
+
+# ================================================================= generic server stack
+generic_src = os.path.join(T, "generic-src")
+generic_port = common.free_port()
+put(os.path.join(generic_src, "patch", "Astrolabe.dll"),
+    get(os.path.join(FIX, "repo-srv", "patch", "Astrolabe.dll")))
+put(os.path.join(generic_src, "stack.py"), """
+from pathlib import Path
+import socket, sys, time
+
+if sys.argv[1] == "build":
+    Path("built.txt").write_text("built")
+elif sys.argv[1] == "stop":
+    Path("stop.txt").write_text("requested")
+else:
+    assert Path("built.txt").read_text() == "built"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", int(sys.argv[2])))
+        listener.listen()
+        print("generic server ready", flush=True)
+        deadline = time.monotonic() + 20
+        while not Path("stop.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if Path("stop.txt").exists():
+            Path("exited.txt").write_text("clean")
+""")
+generic_url, _ = make_repo("generic-server", generic_src)
+python = f'"{sys.executable}"'
+generic_cfg = _re.sub(r"(?ms)^\[server\]\n.*?(?=^\[|\Z)", f"""[server]
+repo = {generic_url}
+ref = main
+build = {python} stack.py build
+run =
+    {python} -c "from pathlib import Path; assert Path('built.txt').is_file()"
+    {python} stack.py run {generic_port}
+stop = {python} stack.py stop
+
+""", PCFG)
+generic_patch, _ = make_repo("generic-source", os.path.join(FIX, "repo-pr"),
+                             {"patcher.cfg": generic_cfg})
+generic_settings = settings.Settings()
+generic_id = profiles.add_source(generic_settings, generic_patch, name="Generic stack")
+with contextlib.redirect_stdout(io.StringIO()):
+    assert profiles.install_source(generic_settings, generic_id, GAME, "7.0.0", "windows", yes=True)
+rc, out = cli_run("server", "build", "--from", generic_id, "-y")
+if rc:
+    print(out)
+generic_settings = settings.Settings()
+generic_sid = generic_settings.get_patch(generic_id).get("server_id")
+check("generic build: CLI executes build and links a ready server", rc == 0 and generic_sid)
+if generic_sid:
+    generic_spec = LS.server_spec(generic_settings, generic_sid)
+    generic_dir, generic_logs = generic_spec["dir"], generic_spec["logs"]
+    check("generic record: ready without a jar, Java or a MongoDB port",
+          LS.refresh(generic_settings, generic_sid)["status"] == "ready"
+          and generic_spec["mongo_port"] is None
+          and get(os.path.join(generic_dir, "built.txt")) == b"built")
+    try:
+        rc, out = cli_run("server", "start", generic_sid, "--wait", "8")
+        address = f"127.0.0.1:{generic_port}"
+        if rc:
+            print(out)
+        check("generic start: CLI launches cfg run without the Java console",
+              rc == 0 and common.wait_port(address, 5)
+              and not os.path.exists(os.path.join(generic_logs, "console.json"))
+              and not os.path.exists(generic_spec["mongo_dir"])
+              and not os.path.exists(os.path.join(generic_dir, "config.json")))
+    finally:
+        stop_rc, _ = cli_run("server", "stop", generic_sid, "--wait", "8")
+    exited = os.path.join(generic_dir, "exited.txt")
+    check("generic log: foreground stack output is captured in the background server log",
+          b"generic server ready" in get(os.path.join(generic_logs, "server.log")))
+    check("generic stop: CLI executes cfg stop, waits for exit and clears supervisor status",
+          stop_rc == 0 and os.path.isfile(exited) and get(exited) == b"clean"
+          and not common.port_up(address) and not LS.status(generic_settings, generic_sid)["running"])

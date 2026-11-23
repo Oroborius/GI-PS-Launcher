@@ -13,7 +13,7 @@ from .common import popen_hidden
 from . import library, localservers, patchstate, profiles
 from .cfg import dispatch_is_listen, parse_dispatch
 from .common import check_cancel, confirm, ctx, die, internal_cmd, log, port_up, wait_port
-from .server import CONSOLE_FILE, server_listen, server_status, spawn_detached
+from .server import CONSOLE_FILE, read_server_pidfile, server_listen, server_status, spawn_detached
 
 START_LABELS = ("Yes, start it", "No, connect anyway")
 
@@ -25,34 +25,58 @@ def child_env(settings):
 
 
 def start_local_server(settings, sid, wait=300):
-    """Start local server `sid`'s supervisor in the background unless it runs. Returns the
-    dispatch address it serves."""
+    """Start the local server supervisor in the background and return its dispatch address.
+
+    For generic stacks the address comes from launcher settings.
+    """
     localservers.ensure_db_choice(settings, sid)
     spec = localservers.server_spec(settings, sid)
     from .deps import ensure
+    generic = bool(spec.get("run"))
     mongo_up = spec.get("external") and port_up(f"127.0.0.1:{spec['mongo_port']}")
-    ensure(["java"] + ([] if mongo_up else ["mongod"]), settings.data_dir, java=spec.get("java"),
-           what="the local server")
-    cfgjson = os.path.join(spec["dir"], "config.json")
-    listen = server_listen(spec["dir"], settings["listen"])
-    if server_status(spec["logs"])["running"] or (os.path.isfile(cfgjson) and port_up(listen)):
+    need = [] if generic else ["java"]
+    if spec.get("mongo_port") and not mongo_up:
+        need.append("mongod")
+    ensure(need, settings.data_dir, java=spec.get("java"), what="the local server")
+    listen = settings["listen"]
+    already_listening = False
+    if not generic:
+        listen = server_listen(spec["dir"], listen)
+        cfgjson = os.path.join(spec["dir"], "config.json")
+        already_listening = os.path.isfile(cfgjson) and port_up(listen)
+    if server_status(spec["logs"])["running"] or already_listening:
         log(f"local server already running ({listen})")
         return listen
     os.makedirs(spec["logs"], exist_ok=True)
     logf = os.path.join(spec["logs"], "server.log")
-    try:
-        os.remove(os.path.join(spec["logs"], CONSOLE_FILE))     # stale: we wait for a new one
-    except OSError:
-        pass
+    if generic:
+        pidf = os.path.join(spec["logs"], "run-server.pid")
+        previous = read_server_pidfile(pidf)
+    else:
+        try:
+            os.remove(os.path.join(spec["logs"], CONSOLE_FILE))     # stale: we wait for a new one
+        except OSError:
+            pass
     p = spawn_detached(["run-server", "--server", sid], logf, env=child_env(settings))
     settings["last"]["server"] = sid
     settings.save()
     log(f"local server {sid} starting in the background (pid {p.pid}, log {logf})")
     if not wait:
         return listen
+    end = time.monotonic() + wait
+    if generic:
+        while time.monotonic() < end:
+            # A packaged launcher can start the supervisor in a child of the spawned process.
+            current = read_server_pidfile(pidf)
+            if current[0] and current != previous and server_status(spec["logs"])["running"]:
+                return listen
+            if p.poll() is not None:
+                break
+            check_cancel()
+            time.sleep(0.2)
+        die(f"the server supervisor stopped or timed out — see {logf}")
     # the port is only known once the supervisor has applied config.json and started the
     # server (it then opens the console channel)
-    end = time.monotonic() + wait
     while not os.path.isfile(os.path.join(spec["logs"], CONSOLE_FILE)):
         if p.poll() is not None or time.monotonic() > end:
             die(f"the server supervisor stopped or timed out — see {logf}")
@@ -111,7 +135,10 @@ def offer_start(settings, pid, d, start_server=None, server=None, wait=300):
     if not start_server:
         log(f"not starting local server {sid} — connecting to {d['url']} anyway")
         return None
-    start_local_server(settings, sid, wait)
+    end = time.monotonic() + wait
+    listen = start_local_server(settings, sid, wait)
+    if rec.get("run") and wait and not wait_port(listen, max(end - time.monotonic(), 1)):
+        die(f"server did not open {listen} within {wait}s — see its server log")
     return sid
 
 
