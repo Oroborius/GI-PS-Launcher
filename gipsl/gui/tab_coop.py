@@ -15,6 +15,8 @@ can't hole-punch (the tunnel reports that). The asyncio loop runs in a backgroun
 import tkinter as tk
 from tkinter import ttk
 
+from .widgets import mono_font
+
 # The joiner's tunnel listens on the SAME local ports the client uses (dispatch 8088, game UDP 22101),
 # so it's a drop-in replacement for the launcher's dispatch forwarder. A pure joiner runs no local
 # server, so these ports are free; Leave frees them for normal play.
@@ -56,9 +58,10 @@ class CoopTab:
         crow = ttk.Frame(host)
         crow.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         crow.columnconfigure(0, weight=1)
+        code_font = mono_font(f, 11)
         self.code_var = tk.StringVar(value="")
         self.code_entry = ttk.Entry(crow, textvariable=self.code_var, state="readonly",
-                                    font=("TkFixedFont", 11))
+                                    font=code_font)
         self.code_entry.grid(row=0, column=0, sticky="ew")
         self.copy_btn = ttk.Button(crow, text="Copy", command=self.copy_code, state="disabled")
         self.copy_btn.grid(row=0, column=1, padx=6)
@@ -69,7 +72,7 @@ class CoopTab:
         arow.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         arow.columnconfigure(0, weight=1)
         self.friend_var = tk.StringVar(value="")
-        self.friend_entry = ttk.Entry(arow, textvariable=self.friend_var, font=("TkFixedFont", 11),
+        self.friend_entry = ttk.Entry(arow, textvariable=self.friend_var, font=code_font,
                                       state="disabled")
         self.friend_entry.grid(row=0, column=0, sticky="ew")
         self.add_btn = ttk.Button(arow, text="Add friend", command=self.add_friend, state="disabled")
@@ -89,7 +92,7 @@ class CoopTab:
         jrow.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2, 0))
         jrow.columnconfigure(0, weight=1)
         self.join_var = tk.StringVar(value="")
-        self.join_entry = ttk.Entry(jrow, textvariable=self.join_var, font=("TkFixedFont", 11))
+        self.join_entry = ttk.Entry(jrow, textvariable=self.join_var, font=code_font)
         self.join_entry.grid(row=0, column=0, sticky="ew")
         self.join_btn = ttk.Button(jrow, text="Join", command=self.start_join)
         self.join_btn.grid(row=0, column=1, padx=6)
@@ -101,7 +104,7 @@ class CoopTab:
         brow.columnconfigure(0, weight=1)
         self.myjoin_var = tk.StringVar(value="")
         self.myjoin_entry = ttk.Entry(brow, textvariable=self.myjoin_var, state="readonly",
-                                      font=("TkFixedFont", 11))
+                                      font=code_font)
         self.myjoin_entry.grid(row=0, column=0, sticky="ew")
         self.copy_join_btn = ttk.Button(brow, text="Copy", command=self.copy_join, state="disabled")
         self.copy_join_btn.grid(row=0, column=1, padx=6)

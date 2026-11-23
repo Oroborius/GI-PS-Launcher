@@ -49,13 +49,19 @@ def apply_palette(root, style, p):
                                             ("active", acc_hover)],
               foreground=[("disabled", p["muted"])], lightcolor=[("active", acc_hover)],
               darkcolor=[("active", acc_hover)])
-    c("TNotebook", background=p["base"], bordercolor=p["border"], tabmargins=(6, 6, 6, 0),
-      lightcolor=p["base"], darkcolor=p["base"])
-    c("TNotebook.Tab", background=p["base"], foreground=p["muted"], padding=(14, 5),
-      bordercolor=p["border"], lightcolor=p["base"], darkcolor=p["base"])
-    style.map("TNotebook.Tab", background=[("selected", p["surface"]), ("active", p["raised"])],
+    c("Tabish.TButton", padding=(12, 2))
+    c("TNotebook", background=p["base"], bordercolor=p["border"],
+      padding=(8, 6, 8, 0), tabmargins=(0, 0, 0, 0),
+      lightcolor=p["surface"], darkcolor=p["surface"])
+    c("TNotebook.Tab", background=p["base"], foreground=p["muted"], padding=(14, 6),
+      bordercolor=p["border"], lightcolor=p["base"], darkcolor=p["base"], focusthickness=0)
+    style.map("TNotebook.Tab",
+              padding=[("selected", (14, 6))],
+              background=[("selected", p["surface"]), ("active", p["raised"])],
               foreground=[("selected", p["fg"]), ("active", p["fg"])],
-              lightcolor=[("selected", p["accent"])])
+              bordercolor=[("selected", p["accent"]), ("active", p["border"])],
+              lightcolor=[("selected", p["surface"]), ("active", p["raised"])],
+              darkcolor=[("selected", p["surface"]), ("active", p["raised"])])
     for s in ("TEntry", "TCombobox"):
         c(s, fieldbackground=p["field"], foreground=p["fg"], insertcolor=p["fg"],
           bordercolor=p["border"], lightcolor=p["field"], darkcolor=p["field"],
