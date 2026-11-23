@@ -55,10 +55,11 @@ class _GameRelay(asyncio.DatagramProtocol):
 
 
 class HostRunner:
-    def __init__(self, endpoint, dispatch_port, game_port):
+    def __init__(self, endpoint, dispatch_port, game_port, target_host="127.0.0.1"):
         self.endpoint = endpoint
         self.dispatch_port = dispatch_port
         self.game_port = game_port
+        self.target_host = target_host     # where the host's own server lives (default: loopback)
         self.muxes = {}
 
     async def _on_session(self, sess, loop):
@@ -66,9 +67,9 @@ class HostRunner:
         sess.on_data = mux.on_frame
         relay = _GameRelay(mux)
         await loop.create_datagram_endpoint(lambda: relay,
-                                            remote_addr=("127.0.0.1", self.game_port))
+                                            remote_addr=(self.target_host, self.game_port))
         mux.on_accept = lambda st: loop.create_task(
-            _pipe_stream_to_tcp(st, "127.0.0.1", self.dispatch_port, loop))
+            _pipe_stream_to_tcp(st, self.target_host, self.dispatch_port, loop))
         mux.on_dgram = relay.send
         self.muxes[sess.sid] = (mux, relay)
 
@@ -84,12 +85,13 @@ class HostRunner:
         self.endpoint.close()
 
 
-async def run_host(dispatch_port=8088, game_port=22101, loop=None):
-    """Start hosting: STUN-discover, listen for joiners, bridge each to the local server. Returns
-    (HostRunner, code). Share `code` with friends."""
+async def run_host(dispatch_port=8088, game_port=22101, target_host="127.0.0.1", loop=None):
+    """Start hosting: STUN-discover, listen for joiners, bridge each to the host's server. Returns
+    (HostRunner, code). Share `code` with friends. target_host is where the server listens (default
+    loopback; a container/LAN IP when the server isn't on the launcher's own loopback)."""
     loop = loop or asyncio.get_event_loop()
     endpoint, code = await tunnel.HostEndpoint.start(loop)
-    runner = HostRunner(endpoint, dispatch_port, game_port)
+    runner = HostRunner(endpoint, dispatch_port, game_port, target_host)
     endpoint.on_session = lambda sess: loop.create_task(runner._on_session(sess, loop))
     return runner, code
 
@@ -206,11 +208,11 @@ class TunnelService:
             self._thread.start()
             self._started.wait(3)
 
-    def host(self, dispatch_port=8088, game_port=22101, timeout=20):
+    def host(self, dispatch_port=8088, game_port=22101, target_host="127.0.0.1", timeout=20):
         """Begin hosting; returns the shareable HOST code. Raises on failure (e.g. no STUN)."""
         self.start()
         fut = asyncio.run_coroutine_threadsafe(
-            run_host(dispatch_port, game_port, self.loop), self.loop)
+            run_host(dispatch_port, game_port, target_host, self.loop), self.loop)
         self._runner, self.host_code = fut.result(timeout)
         return self.host_code
 

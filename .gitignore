@@ -1,14 +1,8 @@
-# Python
-__pycache__/
-*.pyc
-
 # build outputs (published as release assets, not committed)
 dist/
 build/work/
-
-# GenshinManager runtime cache
-GenshinManager/version-cache.json
-cache/
+__pycache__/
+*.pyc
 
 # never commit game assets or launcher art — the background is fetched at runtime from HoYo's public launcher API
 *.webp
@@ -16,25 +10,4 @@ cache/
 *.jpeg
 *.png
 !build/*.svg
-
-# never commit game files, installs, HoYo payloads or patch binaries
-Genshin/
-*-launcher/
-*.dll
-*.exe
-*.sys
-*.blk
-*.pck
-*.7z
-*.7z.[0-9][0-9][0-9]
-*.jar
-secfile/
-*.bin
-*.pem
-logs/
-*.log
-
-# tiny fake fixtures used by the test suites (text/stub files, not real binaries)
-!tests/fixtures/**
-__pycache__/
-*.pyc
+cache/
