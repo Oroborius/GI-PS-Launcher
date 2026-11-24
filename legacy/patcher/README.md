@@ -33,7 +33,7 @@ asks y/N. If stdin is not a terminal, the answer is No.
 # 1. clean game -> ./Genshin/7.0.0/  (+ config.ini with game_version=7.0.0)
 patcher/genshin-patcher.py download ./Genshin -v 7.0.0 -a English
 # 2. patch it; the install (server, tools, runner, prefix, manifest) goes into ./Genshin/
-patcher/genshin-patcher.py patch ./Genshin/7.0.0 --repo https://git.wyrd.games/oroborius/LunaGC-Renewed-ProLinux
+patcher/genshin-patcher.py patch ./Genshin/7.0.0 --repo https://git.wyrd.games/oroborius/ProLinux-Toolkit
 # 3. server (MongoDB + LunaGC); foreground, or --detach for the background
 python3 ./Genshin/genshin-patcher.py run-server --detach
 # 4. client
@@ -52,7 +52,7 @@ default and each skippable:
 5. whether to start the game.
 
 The default repo URL comes from `DEFAULT_PATCH_REPO` at the top of the script, which is set to
-`https://git.wyrd.games/oroborius/LunaGC-Renewed-ProLinux`, the patch source for client 7.0.0 (its
+`https://git.wyrd.games/oroborius/ProLinux-Toolkit`, the patch source for client 7.0.0 (its
 `patcher.cfg` pairs the LunaGC server + its patch series with the client patches). If input ends
 (EOF), the wizard stops. It never treats a missing answer as yes.
 
@@ -431,7 +431,7 @@ HoYoProtect service from it on every launch, as `Game.sh` did.
   `ssh` for SSH mirrors.
 - `pack`, `repack`: `7z`.
 - `patch`: `git`; whatever the cfg's build needs (Java 25 for LunaGC). On Linux, the
-  LunaGC-Renewed-ProLinux repo's steps also need `gcc`, `openssl`, `curl` (its `secfile_fetch`),
+  ProLinux-Toolkit repo's steps also need `gcc`, `openssl`, `curl` (its `secfile_fetch`),
   `7z` and `rsync`.
 - `run-server`: `java`, `mongod`.
 - Linux `run`: `gcc` (once, for the shim) and `openssl` (once, for the cert).

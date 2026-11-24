@@ -483,7 +483,7 @@ sha256 = e34d634385642a1d1a66fd24d46e16a151937214bb422c99cd27e18792d604e7
 ### Annotated full example
 
 This example is based on the public
-[LunaGC-Renewed-ProLinux](https://git.wyrd.games/oroborius/LunaGC-Renewed-ProLinux) patch
+[ProLinux-Toolkit](https://git.wyrd.games/oroborius/ProLinux-Toolkit) patch
 source, with `schema = 2` and a `[client:7.0.0]` section added. Replace the URLs, hashes and
 paths with your own.
 
