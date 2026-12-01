@@ -124,7 +124,7 @@ database 3.1.1 created in `<data>/servers/<id>/mongodb/` is left untouched.
   A line under the address says what Launch will do (forwarder / local server state).
 * **Game library** — download (official / mirrors), verify, add existing installs, **Pack for
   mirror…** (below). The *Content* column shows an install's recorded content hash
-  (official files / modified). Mirror versions are labelled e.g. `7.0.0 (mirror Wyrd, official
+  (official files / modified). Mirror versions are labelled e.g. `7.0.0 (mirror MyMirror, official
   files)` or `(mirror X, modified)` when the mirror publishes content hashes. A running
   download shows its overall progress there and in the status bar: bytes done / total, %,
   smoothed speed, ETA and the current step (`chunk 12/49: downloading`, `extracting`,
@@ -229,7 +229,8 @@ file listed in 7.0.0's `pkg_version` matches them (tested against the real list)
 
 *Game library → select an install → Pack for mirror…* (or `pack GAME_DIR OUT_ROOT`): prepares
 an install — unmodified or modified, patched or not — in the format the downloader reads (the
-same layout as the 7.0.0 mirror made from the official download):
+same layout as a 7.0.0 mirror made from the official download). Mirrors are self-hosted: you
+pack and upload your own; there is no official game-file mirror:
 
     OUT_ROOT/gameassets-index.cfg            lists every version folder (+ content_hash, modified)
     OUT_ROOT/<ver>/game/Genshin-<ver>-game.cNNN.7z + INDEX

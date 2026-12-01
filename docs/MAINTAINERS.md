@@ -602,6 +602,9 @@ content_hash = sha256:0000000000000000000000000000000000000000000000000000000000
 
 A mirror holds an **unpatched** game. The launcher applies the patch separately, at launch.
 
+Mirrors are **self-hosted**. You make your own with the packer (`pack`, below) and upload it
+yourself to your own server. This project does **not** provide any official game-file mirror.
+
 ### Layout
 
 ```
@@ -820,8 +823,8 @@ total_size = 95470902823
 * **Unfinished work:** never publish a `.plan`, `.lock` or `.repack` folder. They come from
   an unfinished `pack` or `repack` and contain local paths.
 
-A typical layout: the root has `gameassets-index.cfg`, and `7.0.0/` has `gameassets.cfg`
-(schema 1) and chunked sets. No official public mirror exists; host your own if you need one.
+Example of a self-hosted mirror: `https://mirror.example.com/genshin/` (a placeholder). Its
+root has `gameassets-index.cfg`, and `7.0.0/` has `gameassets.cfg` (schema 1) and chunked sets.
 
 ### SSH mirrors
 
