@@ -1,4 +1,4 @@
-# GI-PS-Launcher 3.8.0
+# GI-PS-Launcher 3.9.0
 
 Genshin Impact private-server launcher: downloads a clean game (official CDN or a mirror),
 verifies it, patches the client **on launch** from a *patch source*, and connects it to any server
