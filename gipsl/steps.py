@@ -136,6 +136,59 @@ class _R:
         self.returncode, self.stderr = rc, err
 
 
+# forgejo -> GitHub mirror fallback (module constants so tests can point them at local repos)
+PRIMARY_HOST = "git.wyrd.games"
+MIRROR_BASE = "https://github.com/Oroborius"
+SHA40 = re.compile(r'[0-9a-fA-F]{40}')
+_CONN_RE = re.compile(
+    r'could not resolve host|unable to access|connection (refused|timed out|reset)|timed out|'
+    r'failed to connect|couldn.t connect|network is unreachable|no route to host|'
+    r'ssl|tls|gnutls|returned error: 5\d\d|http[^\n]{0,12} 5\d\d|unexpected disconnect|'
+    r'early eof|temporary failure in name resolution|name or service not known', re.I)
+
+
+def is_conn_error(text):
+    """True for a connection-level git failure (DNS, refused, timeout, TLS, HTTP 5xx); a
+    reachable server saying 4xx / not found / missing ref is a real error."""
+    t = text or ""
+    if re.search(r'returned error: 4\d\d|not found|couldn.t find remote ref|does not exist', t, re.I):
+        return False
+    return bool(_CONN_RE.search(t))
+
+
+def candidate_urls(url):
+    """[(url, is_mirror)]: the url, plus its GitHub mirror when it is a forgejo oroborius repo."""
+    out = [(url, False)]
+    m = re.fullmatch(r'https://' + re.escape(PRIMARY_HOST) + r'/oroborius/([^/\s]+?)(?:\.git)?/?',
+                     url or "", re.I)
+    if m:
+        out.append((f"{MIRROR_BASE}/{m.group(1)}", True))
+    return out
+
+
+def mirror_ref(ref, mirror):
+    """The ref to fetch: a forgejo commit SHA lives on the mirror as tag fj/<sha>."""
+    if mirror and ref and SHA40.fullmatch(ref):
+        return f"refs/tags/fj/{ref.lower()}"
+    return ref
+
+
+def fj_sha(url, commit, mirror):
+    """The forgejo SHA of a mirror commit (via its fj/<sha> tag); the commit itself otherwise."""
+    if mirror:
+        r = run_hidden(["git"] + GIT_CFG + ["ls-remote", "--tags", "--", url, "refs/tags/fj/*"],
+                       env=git_env(), capture_output=True, text=True)
+        for ln in (r.stdout or "").splitlines():
+            h, _, name = ln.partition("\t")
+            if h == commit and name.startswith("refs/tags/fj/") and not name.endswith("^{}"):
+                return name[len("refs/tags/fj/"):]
+    return commit
+
+
+def _fallback_log(url, mirror_url):
+    log(f"{url} is unreachable — falling back to the mirror {mirror_url}")
+
+
 def git_fetch(url, ref, dest, label="git"):
     """Shallow checkout of url@ref (branch, tag or commit; None = remote HEAD) into dest.
     Fetched into a fresh <dest>.gipsl-new first and renamed into place, so an interrupted
@@ -152,25 +205,35 @@ def git_fetch(url, ref, dest, label="git"):
         die(f"git init failed: {r.stderr.strip()}")
     run(["config", "core.autocrlf", "false"])
     run(["remote", "add", "origin", url])
-    want = ref or "HEAD"
-    rc, tail = git_progress(tmp, ["fetch", "--progress", "--depth", "1", "--no-tags", "origin",
-                                  want], label)
-    r = _R(rc, "\n".join(tail[-5:]))
-    target = "FETCH_HEAD"
-    if r.returncode and ref and re.fullmatch(r'[0-9a-fA-F]{7,40}', ref):
-        # a commit the server won't serve by id: fetch everything, then check it out
-        rc2, tail2 = git_progress(tmp, ["fetch", "--progress", "--no-tags", "origin",
-                                        "+refs/heads/*:refs/remotes/origin/*",
-                                        "+refs/tags/*:refs/tags/*"], label)
-        if rc2 == 0:
-            r, target = _R(0), ref
-    if r.returncode:
-        die(f"git fetch {url} {want} failed: {r.stderr.strip()}")
+    cands = candidate_urls(url)
+    for i, (u, mir) in enumerate(cands):
+        if i:
+            _fallback_log(url, u)
+            run(["remote", "set-url", "origin", u])
+        want = mirror_ref(ref, mir) or "HEAD"
+        rc, tail = git_progress(tmp, ["fetch", "--progress", "--depth", "1", "--no-tags", "origin",
+                                      want], label)
+        r = _R(rc, "\n".join(tail[-5:]))
+        target = "FETCH_HEAD"
+        if (r.returncode and ref and not mir and not is_conn_error(r.stderr)
+                and re.fullmatch(r'[0-9a-fA-F]{7,40}', ref)):
+            # a commit the server won't serve by id: fetch everything, then check it out
+            rc2, tail2 = git_progress(tmp, ["fetch", "--progress", "--no-tags", "origin",
+                                            "+refs/heads/*:refs/remotes/origin/*",
+                                            "+refs/tags/*:refs/tags/*"], label)
+            if rc2 == 0:
+                r, target = _R(0), ref
+        if not r.returncode:
+            break
+        if i == len(cands) - 1 or not is_conn_error(r.stderr):
+            die(f"git fetch {u} {want} failed: {r.stderr.strip()}")
     rc, tail = git_progress(tmp, ["-c", "advice.detachedHead=false", "checkout", "--progress",
                                   "--detach", target], label)
     if rc:
         die("git checkout failed: " + "\n".join(tail[-5:]))
     commit = run(["rev-parse", "HEAD"]).stdout.strip()
+    if mir:
+        commit = ref.lower() if ref and SHA40.fullmatch(ref) else fj_sha(u, commit, mir)
     lfs_pull(tmp, label)
     os.replace(tmp, dest)
     return commit
@@ -244,22 +307,31 @@ def git_peek_file(url, ref, relpath, workdir):
     run = lambda args: _git(workdir, args)
     if run(["init", "-q"]).returncode:
         die("git init failed")
-    want = ref or "HEAD"
-    r = run(["fetch", "-q", "--depth", "1", "--filter=blob:none", "--no-tags", "--", url, want])
-    if r.returncode and ref and re.fullmatch(r'[0-9a-fA-F]{7,40}', ref):
-        r = run(["fetch", "-q", "--filter=blob:none", "--no-tags", "--", url,
-                 "+refs/heads/*:refs/remotes/o/*"])
-        commit = ref
-    else:
-        commit = "FETCH_HEAD"
-    if r.returncode:
-        die(f"git fetch {url} {want} failed: {r.stderr.strip()}")
+    cands = candidate_urls(url)
+    for i, (u, mir) in enumerate(cands):
+        if i:
+            _fallback_log(url, u)
+        want = mirror_ref(ref, mir) or "HEAD"
+        r = run(["fetch", "-q", "--depth", "1", "--filter=blob:none", "--no-tags", "--", u, want])
+        if r.returncode and ref and not mir and not is_conn_error(r.stderr) \
+                and re.fullmatch(r'[0-9a-fA-F]{7,40}', ref):
+            r = run(["fetch", "-q", "--filter=blob:none", "--no-tags", "--", u,
+                     "+refs/heads/*:refs/remotes/o/*"])
+            commit = ref
+        else:
+            commit = "FETCH_HEAD"
+        if not r.returncode:
+            break
+        if i == len(cands) - 1 or not is_conn_error(r.stderr):
+            die(f"git fetch {u} {want} failed: {r.stderr.strip()}")
     c = run(["rev-parse", "--verify", commit + "^{commit}"])
     if c.returncode:
-        die(f"{url}: {want} is not a commit")
+        die(f"{u}: {want} is not a commit")
     commit = c.stdout.strip()
     t = run_hidden(["git", "-C", workdir, "show", f"{commit}:{relpath}"], env=git_env(),
                        capture_output=True)
+    if mir:
+        commit = ref.lower() if ref and SHA40.fullmatch(ref) else fj_sha(u, commit, mir)
     if t.returncode:
         return None, commit
     return t.stdout.decode("utf-8", "replace"), commit
@@ -268,21 +340,28 @@ def git_peek_file(url, ref, relpath, workdir):
 def git_clone_full(url, dest, ref, commit=None):
     """Full clone (all history) for a profile's repo; then check out `commit` (pinned by the
     validation step) or ref. An existing clone is updated with fetch. Returns HEAD."""
-    if os.path.isdir(os.path.join(dest, ".git")):
-        r = _git(dest, ["fetch", "-q", "--tags", "--force", "--", url,
-                        "+refs/heads/*:refs/remotes/origin/*"])
-        if r.returncode:
-            die(f"git fetch {url} failed: {r.stderr.strip()}")
-    else:
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        if os.path.lexists(dest):               # a half-made earlier clone (no .git)
-            remove_or_die(dest, f"{dest} (an interrupted earlier clone)")
-        r = run_hidden(["git"] + GIT_CFG + ["clone", "-q", "--no-checkout", "-c",
-                                            "core.autocrlf=false", "--", url, dest],
+    cands = candidate_urls(url)
+    for i, (u, mir) in enumerate(cands):
+        if i:
+            _fallback_log(url, u)
+        if os.path.isdir(os.path.join(dest, ".git")):
+            r = _git(dest, ["fetch", "-q", "--tags", "--force", "--", u,
+                            "+refs/heads/*:refs/remotes/origin/*"])
+        else:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.lexists(dest):           # a half-made earlier clone (no .git)
+                remove_or_die(dest, f"{dest} (an interrupted earlier clone)")
+            r = run_hidden(["git"] + GIT_CFG + ["clone", "-q", "--no-checkout", "-c",
+                                                "core.autocrlf=false", "--", u, dest],
                            env=git_env(), capture_output=True, text=True)
-        if r.returncode:
-            die(f"git clone {url} failed: {r.stderr.strip()}")
+        if not r.returncode:
+            break
+        if i == len(cands) - 1 or not is_conn_error(r.stderr):
+            die(f"git {'fetch' if os.path.isdir(os.path.join(dest, '.git')) else 'clone'} "
+                f"{u} failed: {r.stderr.strip()}")
     target = commit or (f"origin/{ref}" if ref else "origin/HEAD")
+    if mir and commit and SHA40.fullmatch(commit):
+        target = f"refs/tags/fj/{commit.lower()}"
     r = _git(dest, ["checkout", "-q", "--force", "--detach", target])
     if r.returncode and ref and not commit:
         r = _git(dest, ["checkout", "-q", "--force", "--detach", ref])     # tag or sha
@@ -290,7 +369,8 @@ def git_clone_full(url, dest, ref, commit=None):
         die(f"git checkout {target} failed: {r.stderr.strip()}")
     _git(dest, ["clean", "-q", "-fdx"])
     lfs_pull(dest)
-    return _git(dest, ["rev-parse", "HEAD"]).stdout.strip()
+    head = _git(dest, ["rev-parse", "HEAD"]).stdout.strip()
+    return commit.lower() if mir and commit and SHA40.fullmatch(commit) else head
 
 
 def java_major():

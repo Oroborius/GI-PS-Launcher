@@ -1031,6 +1031,68 @@ else:
         os.environ["GIPSL_SOPHON_API"] = _api_before
     official._gm_mod = None
 
+# ---- forgejo -> GitHub mirror fallback (local file:// "mirror", unreachable primary)
+from gipsl import steps as _fb
+_g = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True,
+                                         text=True).stdout.strip()
+_old = (_fb.PRIMARY_HOST, _fb.MIRROR_BASE)
+check("fallback: mapping (case-insens., .git, other host/owner)",
+      _fb.candidate_urls("https://GIT.wyrd.games/Oroborius/GI-PS-Launcher.git")
+      == [("https://GIT.wyrd.games/Oroborius/GI-PS-Launcher.git", False),
+          ("https://github.com/Oroborius/GI-PS-Launcher", True)]
+      and len(_fb.candidate_urls("https://git.wyrd.games/oroborius/X")) == 2
+      and len(_fb.candidate_urls("https://git.wyrd.games/other/X")) == 1
+      and len(_fb.candidate_urls("https://example.com/oroborius/X")) == 1)
+check("fallback: conn errors vs real errors",
+      all(_fb.is_conn_error(x) for x in (
+          "fatal: unable to access 'https://x/': Could not resolve host: x",
+          "fatal: unable to access 'https://x/': Failed to connect to x port 443: Connection refused",
+          "fatal: unable to access 'https://x/': Operation timed out",
+          "fatal: unable to access 'https://x/': SSL certificate problem",
+          "fatal: unable to access 'https://x/': The requested URL returned error: 502"))
+      and not any(_fb.is_conn_error(x) for x in (
+          "fatal: couldn't find remote ref refs/heads/nope",
+          "fatal: unable to access 'https://x/': The requested URL returned error: 404",
+          "remote: Repository not found.", "", None)))
+_sha = "ab" * 20
+check("fallback: sha -> fj tag only for 40-hex on the mirror",
+      _fb.mirror_ref(_sha.upper(), True) == "refs/tags/fj/" + _sha
+      and _fb.mirror_ref(_sha, False) == _sha and _fb.mirror_ref("main", True) == "main"
+      and _fb.mirror_ref("abc1234", True) == "abc1234" and _fb.mirror_ref(None, True) is None)
+_mir = os.path.join(T, "fbmirrors"); _wk = os.path.join(T, "fbwork")
+os.makedirs(_mir); os.makedirs(_wk)
+_g("init", "-q", "-b", "main", cwd=_wk)
+open(os.path.join(_wk, "patcher.cfg"), "w").write("hello\n")
+_g("add", ".", cwd=_wk)
+_g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m", cwd=_wk)
+_mc = _g("rev-parse", "HEAD", cwd=_wk)
+_g("tag", "fj/" + _sha, cwd=_wk)
+_g("clone", "-q", "--bare", _wk, os.path.join(_mir, "Fb"))
+_fb.PRIMARY_HOST, _fb.MIRROR_BASE = "127.0.0.1:9", "file://" + _mir
+_u = "https://127.0.0.1:9/oroborius/Fb.git"
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        _t, _c = _fb.git_peek_file(_u, _sha, "patcher.cfg", os.path.join(T, "fbpeek"))
+    check("fallback: peek by forgejo sha -> mirror tag, returns forgejo sha", _t == "hello\n" and _c == _sha)
+    with contextlib.redirect_stdout(io.StringIO()):
+        _t, _c = _fb.git_peek_file(_u, "main", "patcher.cfg", os.path.join(T, "fbpeek2"))
+    check("fallback: peek by branch -> pinned id mapped to forgejo sha", _t == "hello\n" and _c == _sha)
+    with contextlib.redirect_stdout(io.StringIO()):
+        _c = _fb.git_fetch(_u, _sha, os.path.join(T, "fbfetch"), "t")
+    check("fallback: git_fetch by sha", _c == _sha and os.path.isfile(os.path.join(T, "fbfetch", "patcher.cfg")))
+    with contextlib.redirect_stdout(io.StringIO()):
+        _c = _fb.git_fetch(_u, "main", os.path.join(T, "fbfetch2"), "t")
+    check("fallback: git_fetch by branch", _c == _sha)
+    with contextlib.redirect_stdout(io.StringIO()):
+        _c = _fb.git_clone_full(_u, os.path.join(T, "fbclone"), None, _sha)
+    check("fallback: git_clone_full pinned forgejo sha", _c == _sha
+          and _g("rev-parse", "HEAD", cwd=os.path.join(T, "fbclone")) == _mc)
+    check("fallback: missing ref on the mirror stays an error",
+          dies(_fb.git_fetch, _u, "nope-branch", os.path.join(T, "fbfetch3"), "t")
+          and dies(_fb.git_fetch, _u, "cd" * 20, os.path.join(T, "fbfetch4"), "t"))
+finally:
+    _fb.PRIMARY_HOST, _fb.MIRROR_BASE = _old
+
 BUILD = os.path.join(APP, "build")
 check("build/: PyInstaller spec present", os.path.isfile(os.path.join(BUILD, "gi-ps-launcher.spec")))
 
