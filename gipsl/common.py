@@ -9,7 +9,7 @@ APP_NAME = "gi-ps-launcher"
 PACKER_ID = f"{APP_NAME} {__version__}"
 # every HTTP(S) request the launcher makes sends this (some APIs, e.g. Adoptium, answer 403 to
 # urllib's default "Python-urllib/3.x")
-USER_AGENT = f"{APP_NAME}/{__version__} (+https://git.wyrd.games/oroborius/GI-PS-Launcher)"
+USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/Oroborius/GI-PS-Launcher)"
 
 ASSET_CFG = "gameassets.cfg"
 INDEX_CFG = "gameassets-index.cfg"

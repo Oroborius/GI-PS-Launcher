@@ -367,21 +367,21 @@ class Controller:
         return results
 
     def check_launcher_update(self):
-        """Check the GI-PS-Launcher forgejo 'latest release' against this build. Returns
+        """Check the GI-PS-Launcher GitHub 'latest release' (forgejo as fallback) against this build. Returns
         {current, latest, newer, url, notes}; newer=False with an 'error' on any failure (offline,
         rate-limited, etc.) so the caller can stay quiet."""
         import json
 
         from . import __version__
-        api = "https://git.wyrd.games/api/v1/repos/oroborius/GI-PS-Launcher/releases/latest"
-        rels = "https://git.wyrd.games/oroborius/GI-PS-Launcher/releases"
-        gh = "https://api.github.com/repos/Oroborius/GI-PS-Launcher/releases/latest"
+        api = "https://api.github.com/repos/Oroborius/GI-PS-Launcher/releases/latest"   # primary
+        rels = "https://github.com/Oroborius/GI-PS-Launcher/releases"
+        gh = "https://git.wyrd.games/api/v1/repos/oroborius/GI-PS-Launcher/releases/latest"  # fallback
         try:
             try:
                 with common.http_open(api, timeout=15) as r:
                     rel = json.load(r)
-            except Exception as e:                   # forgejo down: the GitHub mirror
-                common.log(f"launcher update check: {api} failed ({e}) — trying the GitHub mirror")
+            except Exception as e:                   # GitHub down: the forgejo copy
+                common.log(f"launcher update check: {api} failed ({e}) — trying git.wyrd.games")
                 with common.http_open(gh, timeout=15) as r:
                     rel = json.load(r)
         except Exception as e:                       # offline / API down — never fail the update

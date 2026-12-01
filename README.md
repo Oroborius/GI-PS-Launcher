@@ -1,4 +1,4 @@
-# GI-PS-Launcher 3.9.0
+# GI-PS-Launcher 3.9.1
 
 Genshin Impact private-server launcher: downloads a clean game (official CDN or a mirror),
 verifies it, patches the client **on launch** from a *patch source*, and connects it to any server
@@ -18,7 +18,7 @@ that have nothing new.
 
 | What | Where the new version comes from | How you notice |
 |---|---|---|
-| **The launcher** itself | [Releases](https://git.wyrd.games/oroborius/GI-PS-Launcher/releases) | a newer tag than the version in the window title |
+| **The launcher** itself | [Releases](https://github.com/Oroborius/GI-PS-Launcher/releases) | a newer tag than the version in the window title |
 | **The patch** (client patch + server fixes) | the patch source's git repo | the patch repo has new commits (or you were told so) |
 | **The local server** (only if you host one) | rebuilt from the updated patch source | after every patch update that touches the server |
 

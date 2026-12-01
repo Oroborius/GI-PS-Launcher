@@ -33,7 +33,7 @@ asks y/N. If stdin is not a terminal, the answer is No.
 # 1. clean game -> ./Genshin/7.0.0/  (+ config.ini with game_version=7.0.0)
 patcher/genshin-patcher.py download ./Genshin -v 7.0.0 -a English
 # 2. patch it; the install (server, tools, runner, prefix, manifest) goes into ./Genshin/
-patcher/genshin-patcher.py patch ./Genshin/7.0.0 --repo https://git.wyrd.games/oroborius/ProLinux-Toolkit
+patcher/genshin-patcher.py patch ./Genshin/7.0.0 --repo https://github.com/Oroborius/ProLinux-Toolkit
 # 3. server (MongoDB + LunaGC); foreground, or --detach for the background
 python3 ./Genshin/genshin-patcher.py run-server --detach
 # 4. client
@@ -52,7 +52,7 @@ default and each skippable:
 5. whether to start the game.
 
 The default repo URL comes from `DEFAULT_PATCH_REPO` at the top of the script, which is set to
-`https://git.wyrd.games/oroborius/ProLinux-Toolkit`, the patch source for client 7.0.0 (its
+`https://github.com/Oroborius/ProLinux-Toolkit`, the patch source for client 7.0.0 (its
 `patcher.cfg` pairs the LunaGC server + its patch series with the client patches). If input ends
 (EOF), the wizard stops. It never treats a missing answer as yes.
 

@@ -1038,8 +1038,8 @@ _g = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd, check=True, captu
 _old = (_fb.PRIMARY_HOST, _fb.MIRROR_BASE)
 check("fallback: mapping (case-insens., .git, other host/owner)",
       _fb.candidate_urls("https://GIT.wyrd.games/Oroborius/GI-PS-Launcher.git")
-      == [("https://GIT.wyrd.games/Oroborius/GI-PS-Launcher.git", False),
-          ("https://github.com/Oroborius/GI-PS-Launcher", True)]
+      == [("https://github.com/Oroborius/GI-PS-Launcher", True),
+          ("https://GIT.wyrd.games/Oroborius/GI-PS-Launcher.git", False)]
       and len(_fb.candidate_urls("https://git.wyrd.games/oroborius/X")) == 2
       and len(_fb.candidate_urls("https://git.wyrd.games/other/X")) == 1
       and len(_fb.candidate_urls("https://example.com/oroborius/X")) == 1)

@@ -483,7 +483,7 @@ sha256 = e34d634385642a1d1a66fd24d46e16a151937214bb422c99cd27e18792d604e7
 ### Annotated full example
 
 This example is based on the public
-[ProLinux-Toolkit](https://git.wyrd.games/oroborius/ProLinux-Toolkit) patch
+[ProLinux-Toolkit](https://github.com/Oroborius/ProLinux-Toolkit) patch
 source, with `schema = 2` and a `[client:7.0.0]` section added. Replace the URLs, hashes and
 paths with your own.
 
@@ -697,7 +697,7 @@ languages = English
 sets = game, audio-English
 total_size = 95470902823
 created = 2026-11-18T05:24:02Z
-packer = gi-ps-launcher 3.9.0
+packer = gi-ps-launcher 3.9.1
 pkg_version_md5 = <32 hex>
 content_hash = sha256:<64 hex>
 content_files = <number>
@@ -815,7 +815,7 @@ total_size = 95470902823
 * **Directory listing is optional.** It is only needed when there is no
   `gameassets-index.cfg`.
 * **Don't block the launcher's User-Agent**, which is `gi-ps-launcher/<version>
-  (+https://git.wyrd.games/oroborius/GI-PS-Launcher)`.
+  (+https://github.com/Oroborius/GI-PS-Launcher)`.
 * **Size limits:** cfg and `INDEX` files must be smaller than 16 MiB.
 * **Unfinished work:** never publish a `.plan`, `.lock` or `.repack` folder. They come from
   an unfinished `pack` or `repack` and contain local paths.

@@ -88,7 +88,7 @@ def _wizard(st):
     ps = st.patch_sources()
     pid = st["last"].get("patch") if st["last"].get("patch") in ps else (next(iter(ps)) if ps else "")
     if ask_yn("Step 2/4: add a patch source (repo with patcher.cfg)?", not ps):
-        url = ask("Patch repo (https git URL)", "https://git.wyrd.games/oroborius/ProLinux-Toolkit")
+        url = ask("Patch repo (https git URL)", "https://github.com/Oroborius/ProLinux-Toolkit")
         ref = ask("Branch/tag/commit (empty = default)", "")
         try:
             pid = profiles.add_source(st, url, ref or None, None, game, detect_installed(game)[0])
