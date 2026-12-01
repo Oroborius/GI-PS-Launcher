@@ -820,8 +820,8 @@ total_size = 95470902823
 * **Unfinished work:** never publish a `.plan`, `.lock` or `.repack` folder. They come from
   an unfinished `pack` or `repack` and contain local paths.
 
-Example of a public mirror: <https://dl.wyrd.games/genshin/>. Its root has
-`gameassets-index.cfg`, and `7.0.0/` has `gameassets.cfg` (schema 1) and chunked sets.
+A typical layout: the root has `gameassets-index.cfg`, and `7.0.0/` has `gameassets.cfg`
+(schema 1) and chunked sets. No official public mirror exists; host your own if you need one.
 
 ### SSH mirrors
 
