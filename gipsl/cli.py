@@ -288,8 +288,12 @@ def cmd_server(a):
             except SystemExit:
                 if a.version:
                     raise
-        if not localservers.build_server(st, src, a.name, a.yes, game=game, version=ver):
+        if not localservers.build_server(st, src, a.name, a.yes, game=game, version=ver,
+                                       force=True):
             sys.exit(1)
+    elif act == "info":
+        for line in localservers.version_report(st, _pick_server(st, a.target)):
+            print(line)
     elif act == "list":
         for sid in sorted(st.servers()):
             r = localservers.refresh(st, sid)
@@ -595,7 +599,7 @@ def build_parser():
                                     "uses a server directory in place (no repo URL); build fetches "
                                     "and builds the server a patch source's patcher.cfg describes.")
     sv.add_argument("action", choices=["add-existing", "set-db", "build", "list", "start", "stop",
-                                       "cmd", "remove"])
+                                       "cmd", "remove", "info"])
     sv.add_argument("target", nargs="?", help="server dir (add-existing) or server id")
     sv.add_argument("command", nargs="*", help="cmd: the console command")
     sv.add_argument("--from", dest="source", help="build: the patch source whose [server] to build")

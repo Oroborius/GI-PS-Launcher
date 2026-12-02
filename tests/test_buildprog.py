@@ -268,7 +268,7 @@ def run_build(**kw):
     common.set_ctx(common.JobContext(log=logs.append, build=infos.append,
                                      confirm=lambda t, d, lb=None: True))
     try:
-        sid = LS.build_server(st, "fakesrc", yes=True, osname="linux", **kw)
+        sid = LS.build_server(st, "fakesrc", yes=True, osname="linux", force=True, **kw)
     finally:
         common.set_ctx(None)
     return sid, logs, infos
@@ -318,7 +318,7 @@ check("rebuild: expects the stored 12 tasks ('task k/~12'), reaches 100%", sid2 
 
 # ---- cancel during gradle (the GUI job): process tree killed, state 'cancelled'
 os.environ["FAKE_GRADLE_SLEEP"] = "20"
-j = Job("build server from fakesrc", LS.build_server, st, "fakesrc", None, True, sid, "linux").start()
+j = Job("build server from fakesrc", LS.build_server, st, "fakesrc", None, True, sid, "linux", None, None, True).start()
 seen, t_end, cancelled_at = [], time.time() + 60, None
 while j.running and time.time() < t_end:
     for ev in j.poll():

@@ -185,6 +185,48 @@ def fj_sha(url, commit, mirror):
     return commit
 
 
+def remote_commits(url, ref):
+    """Commit SHAs `ref` currently points at on the first reachable candidate host: the commit
+    itself plus (mirror) its forgejo SHA, so it compares equal to a stored built commit from
+    either host. A 40-hex pin is returned as is. Empty set when it cannot be resolved."""
+    if ref and SHA40.fullmatch(ref):
+        return {ref.lower()}
+    for u, mir in candidate_urls(url):
+        pats = [ref or "HEAD"] + ([f"{ref}^{{}}"] if ref else [])
+        r = run_hidden(["git"] + GIT_CFG + ["ls-remote", "--", u] + pats,
+                       env=git_env(), capture_output=True, text=True)
+        hs = {ln.split("\t")[0] for ln in (r.stdout or "").splitlines() if "\t" in ln}
+        if r.returncode == 0 and hs:
+            return hs | {fj_sha(u, h, mir) for h in hs} if mir else hs
+    return set()
+
+
+def commit_subjects(repo, old, limit=30):
+    """['<abbrev> <subject>', ...] for the commits in old..HEAD of a (shallow) checkout, newest
+    first, capped at `limit` (a final '... and N more' line when cut). None when the range can
+    not be known (no old sha, old not fetchable, not an ancestor): callers just skip the list."""
+    if not old or not SHA40.fullmatch(old):
+        return None
+    old = old.lower()
+    _git(repo, ["fetch", "-q", "--no-tags", "--depth", "200", "origin", "HEAD"])
+    ref = None
+    for cand, spec in ((old, old), (f"refs/tags/fj/{old}", f"+refs/tags/fj/{old}:refs/tags/fj/{old}")):
+        if _git(repo, ["rev-parse", "-q", "--verify", f"{cand}^{{commit}}"]).returncode:
+            _git(repo, ["fetch", "-q", "--no-tags", "--depth", "200", "origin", spec])
+        if not _git(repo, ["rev-parse", "-q", "--verify", f"{cand}^{{commit}}"]).returncode:
+            ref = cand
+            break
+    if ref is None or _git(repo, ["merge-base", "--is-ancestor", ref, "HEAD"]).returncode:
+        return None
+    r = _git(repo, ["log", "--format=%h %s", f"{ref}..HEAD"])
+    if r.returncode:
+        return None
+    lines = [x for x in r.stdout.splitlines() if x.strip()]
+    if len(lines) > limit:
+        lines = lines[:limit] + [f"... and {len(lines) - limit} more"]
+    return lines
+
+
 def _fallback_log(url, next_url):
     log(f"fetching {url} failed — trying {next_url}")
 

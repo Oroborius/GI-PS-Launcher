@@ -53,6 +53,7 @@ class LocalServerTab:
         ctl.columnconfigure(2, weight=1)
         ttk.Button(ctl, text="Start", command=self.start).grid(row=0, column=0)
         ttk.Button(ctl, text="Stop", command=self.stop).grid(row=0, column=1, padx=4)
+        ttk.Button(ctl, text="Version", command=self.version_info).grid(row=0, column=4, padx=4)
         self.quest = tk.BooleanVar(value=True)
         ttk.Checkbutton(ctl, text="Quest Mode", variable=self.quest,
                         command=self.toggle_quest).grid(row=0, column=2, sticky="w", padx=(12, 0))
@@ -145,6 +146,15 @@ class LocalServerTab:
         self.state.set(f"Quest Mode {'enabled' if self.quest.get() else 'disabled'} for this server — "
                        f"restart it (Stop then Start) to apply.")
 
+    def version_info(self):
+        if not self.pid:
+            self.state.set("Select a local server first.")
+            return
+        try:
+            self.log.append(self.c.server_version_info(self.pid))
+        except LauncherError as e:
+            self.state.set(str(e))
+
     def poll_status(self):
         if not self.pid:
             return
@@ -153,8 +163,10 @@ class LocalServerTab:
             rec = self._rows.get(self.pid, ({}, False))[0]
             extra = "" if rec.get("status") in ("ready", None) else \
                 f" — {rec.get('status')}: " + "; ".join(rec.get("problems") or [])
+            c = rec.get("commit")
             self.state.set(f"{self.pid}: " + (f"running (pid {s['pid']})" if s["running"]
-                                              else "stopped") + extra)
+                                              else "stopped") + extra
+                           + (f" — built at {c[:12]}" if c else ""))
         except LauncherError as e:
             self.state.set(str(e))
 

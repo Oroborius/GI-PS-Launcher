@@ -349,13 +349,15 @@ def build_plan(srv, values, osname, keep):
 
 
 def build_server(settings, source, name=None, yes=False, sid=None, osname=None, game=None,
-                 version=None):
+                 version=None, force=False):
     """Build (or rebuild) the server described by patch source `source`'s [server] section.
     A server previously built from the same source is rebuilt in place (config.json kept).
     game/version: the install it is for — its content hash is checked against the patch
     source's [client:<version>] content_hash (a warning, Continue/Cancel).
     One job at a time: the patch source and the server are locked while it runs; the patch
-    source must be installed (its repo cloned) first."""
+    source must be installed (its repo cloned) first.
+    force=False (the Update flow): a server already built at the commit to build is left alone
+    ("already up to date at <sha>"); explicit Build / Rebuild passes force=True."""
     import contextlib
     need_git()
     prec = settings.get_patch(source)
@@ -365,10 +367,10 @@ def build_server(settings, source, name=None, yes=False, sid=None, osname=None, 
     with contextlib.ExitStack() as stack:
         stack.enter_context(ResourceLock(settings.patch_dir(source), "building a server",
                                          "patch source"))
-        return _build_server(settings, source, name, yes, sid, osname, game, version, stack)
+        return _build_server(settings, source, name, yes, sid, osname, game, version, stack, force)
 
 
-def _build_server(settings, source, name, yes, sid, osname, game, version, stack):
+def _build_server(settings, source, name, yes, sid, osname, game, version, stack, force=False):
     osname = osname or host_os()
     prec = settings.get_patch(source)
     if game and version:
@@ -405,7 +407,7 @@ def _build_server(settings, source, name, yes, sid, osname, game, version, stack
     home = settings.server_home(sid)
     stack.enter_context(ResourceLock(home, "build", "local server"))
     try:
-        return _build_locked(settings, source, srv, sid, old, home, osname, yes)
+        return _build_locked(settings, source, srv, sid, old, home, osname, yes, force)
     except BaseException as e:
         try:
             rec = settings.get_server(sid)
@@ -422,12 +424,32 @@ def _build_server(settings, source, name, yes, sid, osname, game, version, stack
         raise
 
 
-def _build_locked(settings, source, srv, sid, old, home, osname, yes):
+def up_to_date(settings, source, srv, sid, old):
+    """The commit the server is already built at when building again would change nothing
+    (same server commit, resources ref and patch-source commit, checkout still there), else None."""
+    if not old or old.get("status") != "ready" or not old.get("commit"):
+        return None
+    if not _built_checkout_exists(old, server_dir(settings, sid)):
+        return None
+    if old.get("resources_ref") != srv.get("resources_ref") or \
+            old.get("source_commit") != settings.get_patch(source).get("commit"):
+        return None
+    from .steps import remote_commits
+    return old["commit"] if old["commit"].lower() in {
+        h.lower() for h in remote_commits(srv["repo"], srv["ref"])} else None
+
+
+def _build_locked(settings, source, srv, sid, old, home, osname, yes, force=False):
     target = server_dir(settings, sid)
     prepo = profiles.pdir(settings, source, "repo")
     values = {"server": target, "install": home, "stage": os.path.join(home, "stage"),
               "repo": prepo, "game": "", "tools": profiles.pdir(settings, source, "tools")}
     keep = not srv.get("run") and os.path.isfile(os.path.join(target, "config.json"))
+    if not force:
+        same = up_to_date(settings, source, srv, sid, old)
+        if same:
+            log(f"local server {sid!r} already up to date at {same[:12]}")
+            return sid
     from .deps import ensure
     need = []
     if srv.get("java") and srv.get("build"):
@@ -492,6 +514,26 @@ def build_weights(rec, srv, values, osname):
     return None
 
 
+def log_changes(target, old, new):
+    """Log the commit subjects between the previously built commit and the new one."""
+    from .steps import _git, commit_subjects
+    if not old:                       # first build: keep a little history for the version report
+        try:
+            _git(target, ["fetch", "-q", "--no-tags", "--depth", "30", "origin", "HEAD"])
+        except Exception:
+            pass
+    if not old or old.lower() == (new or "").lower():
+        return
+    try:
+        lines = commit_subjects(target, old)
+    except Exception:
+        lines = None
+    if lines:
+        log(f"changes since {old[:12]} ({len(lines)} shown):")
+        for ln in lines:
+            log(f"  {ln}")
+
+
 def _build_steps(settings, source, srv, sid, home, target, values, osname, keep, bp):
     keep_cfg = None
     os.makedirs(home, exist_ok=True)
@@ -504,9 +546,11 @@ def _build_steps(settings, source, srv, sid, home, target, values, osname, keep,
     if rec.get("run") and rec.get("status") == "ready":
         rec.update(status="not built")
         settings.put_server(sid, rec)
+    old_commit = rec.get("commit") if _built_checkout_exists(rec, target) else None
     remove_or_die(target, f"the old server checkout {target}")
     log(f"fetching server {srv['repo']} @ {srv['ref']}")
     scommit = git_fetch(srv["repo"], srv["ref"], target, "server")
+    log_changes(target, old_commit, scommit)
     if srv.get("resources_repo"):
         bp.start("resources", srv["resources_repo"])
         rdir = contained(target, srv.get("resources_dir") or "resources", "resources_dir")
@@ -536,7 +580,8 @@ def _build_steps(settings, source, srv, sid, home, target, values, osname, keep,
     rec.update(artifact=srv["artifact"], java=srv.get("java"), commit=scommit,
                run=srv.get("run"), stop=srv.get("stop"), mongo_port=mongo_port,
                config_set=[[list(p), v] for p, v in srv.get("config_set") or []],
-               source=source, status="ready", problems=[], built=time.time(), last_error=None)
+               source=source, resources_ref=srv.get("resources_ref"),
+               source_commit=settings.get_patch(source).get("commit"), status="ready", problems=[], built=time.time(), last_error=None)
     settings.put_server(sid, rec)
     if not settings.get_patch(source).get("server_id"):
         profiles.link_server(settings, source, sid)
@@ -638,6 +683,24 @@ def server_spec(settings, sid):
             "mongo_port": rec.get("mongo_port") or 27017,
             "config_set": [(p, v) for p, v in config_set] + config_overrides_pairs(rec) + quest_cs,
             "logs": logs, "mongo_dir": mongo_dir, "on_mongo_port": on_port}
+
+
+def version_report(settings, sid, limit=8):
+    """Lines for the UI/CLI: launcher version, the server commit it was built at, and the most
+    recent commit subjects of that checkout (offline; whatever history the clone has)."""
+    from . import __version__
+    rec = settings.get_server(sid)
+    lines = [f"launcher v{__version__}"]
+    c = rec.get("commit")
+    lines.append(f"server {sid}: " + (f"built at {c[:12]}" if c else "not built from a repo"))
+    d = server_dir(settings, sid)
+    if c and os.path.isdir(os.path.join(d, ".git")):
+        from .steps import _git
+        r = _git(d, ["log", "--format=%h %s", "-n", str(limit)])
+        if r.returncode == 0 and r.stdout.strip():
+            lines.append("recent changes:")
+            lines.extend("  " + x for x in r.stdout.splitlines())
+    return lines
 
 
 def status(settings, sid):

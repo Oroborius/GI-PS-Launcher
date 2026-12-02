@@ -451,7 +451,7 @@ class Controller:
             (self.installed() or [None])[0]
         return localservers.build_server(self.st, source, name or None,
                                          game=e["path"] if e else None,
-                                         version=e["version"] if e else None)
+                                         version=e["version"] if e else None, force=True)
 
     def server_remove(self, sid):
         from . import localservers
@@ -612,6 +612,10 @@ class Controller:
     def server_status(self, sid):
         from . import localservers
         return localservers.status(self.st, sid)
+
+    def server_version_info(self, sid):
+        from . import localservers
+        return localservers.version_report(self.st, sid)
 
     def server_start(self, sid, wait=300):
         from .launch import start_local_server
