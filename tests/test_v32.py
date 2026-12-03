@@ -536,6 +536,14 @@ st10.put_server(sid10, r10)
 check("3.1.1 record (no database choice): the server's own data dir is detected and saved before "
       "start", st10.get_server(sid10)["mongo_dbpath"] == os.path.join(V, "srv10", "mongodb-data")
       and "saved" in o10b)
+_coop = ["server", "game", "gameOptions", "questing", "coop"]
+_cq0 = [v for p, v in LS.server_spec(st10, sid10)["config_set"] if list(p) == _coop]
+_rec = dict(st10.get_server(sid10))
+st10.put_server(sid10, dict(_rec, coop_quests=True))
+_cq1 = [v for p, v in LS.server_spec(st10, sid10)["config_set"] if list(p) == _coop]
+st10.put_server(sid10, _rec)
+check("co-op quests: never set leaves the config alone, the checkbox writes questing.coop",
+      _cq0 == [] and _cq1 == [True])
 spec10 = dict(LS.server_spec(st10, sid10), mongo_dbpath=None, mongo_new_db=False)
 check("server: an existing server without a database choice never gets an empty mongod",
       "never starts an empty database" in err_of(server.ensure_mongo, spec10)

@@ -55,8 +55,13 @@ class LocalServerTab:
         ttk.Button(ctl, text="Stop", command=self.stop).grid(row=0, column=1, padx=4)
         ttk.Button(ctl, text="Version", command=self.version_info).grid(row=0, column=4, padx=4)
         self.quest = tk.BooleanVar(value=True)
-        ttk.Checkbutton(ctl, text="Quest Mode", variable=self.quest,
-                        command=self.toggle_quest).grid(row=0, column=2, sticky="w", padx=(12, 0))
+        quests = ttk.Frame(ctl)
+        quests.grid(row=0, column=2, sticky="w", padx=(12, 0))
+        ttk.Checkbutton(quests, text="Quest Mode", variable=self.quest,
+                        command=self.toggle_quest).pack(side="left")
+        self.coop_quests = tk.BooleanVar(value=False)
+        ttk.Checkbutton(quests, text="Co-op quests (experimental)", variable=self.coop_quests,
+                        command=self.toggle_coop_quests).pack(side="left", padx=(12, 0))
         self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
         ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
                         command=self.toggle_filter).grid(row=0, column=3, sticky="e")
@@ -124,6 +129,7 @@ class LocalServerTab:
         self.pid = sid
         if sid:
             self.quest.set(self.c.server_questing(sid))
+            self.coop_quests.set(self.c.server_coop_quests(sid))
         self.log.clear()
         self.tail = self.c.server_log_tail(self.pid, self.hide.get()) if self.pid else None
         if self.tail:
@@ -145,6 +151,17 @@ class LocalServerTab:
         self.c.set_server_questing(self.pid, self.quest.get())
         self.state.set(f"Quest Mode {'enabled' if self.quest.get() else 'disabled'} for this server — "
                        f"restart it (Stop then Start) to apply.")
+
+    def toggle_coop_quests(self):
+        if not self.pid:
+            self.coop_quests.set(False)
+            self.state.set("Select a local server first to toggle Co-op quests.")
+            return
+        on = self.coop_quests.get()
+        self.c.set_server_coop_quests(self.pid, on)
+        self.state.set(f"Co-op quests {'enabled' if on else 'disabled'} for this server — restart it "
+                       f"(Stop then Start) to apply."
+                       + (" Needs Quest Mode and an up-to-date server build." if on else ""))
 
     def version_info(self):
         if not self.pid:
