@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GI-PS-Launcher
+Comment=Genshin Impact private-server launcher
+Exec=gi-ps-launcher
+Icon=gi-ps-launcher
+Terminal=false
+Categories=Game;

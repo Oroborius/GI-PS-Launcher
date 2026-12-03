@@ -1,0 +1,17 @@
+#!/bin/bash
+if [ "$1" = -version ]; then echo 'openjdk version "25.0.1" 2025-10-21' >&2; exit 0; fi
+if [ ! -f config.json ]; then
+  echo "[fakejava] generating config.json"
+  printf '{\n  "databaseInfo": {"server": {"connectionUri": "mongodb://127.0.0.1:27017", "collection": "grasscutter"}, "game": {"connectionUri": "mongodb://127.0.0.1:27017", "collection": "grasscutter"}},\n  "server": {"http": {"bindPort": 8088}, "dispatch": {"regions": [{"Name": "LunaGC", "Ip": "127.0.0.1", "Port": 22101}]}},\n  "version": 13\n}\n' > config.json
+fi
+PORT=$(python3 -c 'import json;print(json.load(open("config.json"))["server"]["http"]["bindPort"])')
+python3 -c '
+import socket,sys,threading
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen()
+threading.Thread(target=lambda:[s.accept()[0].close() for _ in iter(int,1)],daemon=True).start()
+print("[fakejava] listening", sys.argv[1], flush=True)
+for line in sys.stdin:
+    print("[fakejava] console:", line.strip(), flush=True)
+    if line.strip()=="stop": sys.exit(0)
+print("[fakejava] EOF detected on stdin", flush=True)
+' $PORT
