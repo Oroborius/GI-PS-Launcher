@@ -645,6 +645,8 @@ if not DEPS.is_ok("git-lfs")[0]:
           "from pointer files)", "Git LFS" in e_ and "required" in e_)
 _path0 = os.environ["PATH"]
 os.environ["PATH"] = _lfsbin + os.pathsep + _path0
+_gcg = os.environ.get("GIT_CONFIG_GLOBAL")
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull    # a global `git lfs install` would run the fake as a filter
 try:
     (c_, ol) = quietly(STEPS.git_fetch, lfs_url, None, os.path.join(V, "lfs2"), "resources")
     check("LFS: git lfs install --local + pull; real files afterwards, progress lines handled",
@@ -657,8 +659,33 @@ try:
 finally:
     os.environ["PATH"] = _path0
     os.environ.pop("FAKE_LFS_NOOP", None)
+    os.environ.pop("GIT_CONFIG_GLOBAL", None)
+    if _gcg is not None:
+        os.environ["GIT_CONFIG_GLOBAL"] = _gcg
 check("deps: git-lfs is a known dependency (winget GitHub.GitLFS / git-lfs packages)",
       DEPS.DEPS["git-lfs"]["winget"] == "GitHub.GitLFS" and "git-lfs" in DEPS.DEPS["git-lfs"]["pkgs"]["pacman"])
+# 3.10.1: Windows installs without winget; nothing Linux-only listed there; git before git-lfs
+_osname, _ensured = os.name, []
+_real = DEPS.is_ok, DEPS.install_portable, DEPS.options, DEPS._refresh_windows_path
+_have = set()
+try:
+    DEPS.is_ok = lambda n, java=None: (n in _have and (n != "git-lfs" or "git" in _have), n)
+    DEPS.install_portable = lambda kind, d, java=None: (_ensured.append(kind), _have.add(kind))
+    DEPS.options = lambda n, java=None: [("portable", "portable", n), ("page", "page", "http://x/")]
+    quietly(DEPS.ensure, ["git-lfs", "7z"], V, None, True)
+    check("deps: git-lfs without git installs git first, never falls through to the web page",
+          _ensured == ["git", "git-lfs", "7z"])
+    DEPS._refresh_windows_path = lambda: _have.add("curl")
+    check("deps: programs installed while the launcher is open are found by the next check",
+          DEPS.missing(["curl"]) == [])
+    DEPS.os.name = "nt"
+    _rel = DEPS.relevant()
+finally:
+    DEPS.os.name = _osname
+    DEPS.is_ok, DEPS.install_portable, DEPS.options, DEPS._refresh_windows_path = _real
+check("deps: Windows does not list gcc/openssl/rsync; Linux does",
+      not {"gcc", "openssl", "rsync"} & set(_rel) and {"gcc", "openssl", "rsync"} <= set(DEPS.relevant())
+      and _rel.index("git") < _rel.index("git-lfs"))
 # --- 11.7 {python}, --internal runpy, gradle ---------------------------------------------
 _vals = {"repo": "/r", "server": "/s", "stage": "/st", "game": "/g", "install": "/i", "tools": "/t"}
 f1 = STEPS.fill("python3 bin/remove-openstates.py {repo}/x", _vals, "linux")

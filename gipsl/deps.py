@@ -6,6 +6,8 @@ Options per dependency, default first:
   Adoptium API, whose response carries the sha256 of the archive) and MongoDB (official
   fastdl.mongodb.org archive, verified against its published .sha256 file) are unpacked into
   <data>/deps/<name>/ and put on PATH for the launcher and its children;
+  On Windows also git (MinGit), Git LFS and 7-Zip, from their official GitHub releases with the
+  sha256 pinned here;
 - the system package manager: pacman / apt-get / dnf / zypper (Linux, through pkexec when there
   is no terminal, else sudo), winget (Windows), or the download page when none applies.
 MongoDB has no official package on Arch (AUR only) and needs MongoDB's own repo on Debian/Fedora/
@@ -21,6 +23,14 @@ GIT_LFS_VERSION = "3.8.1"
 # sha256 pinned from git-lfs's signed sha256sums.asc for v3.8.1 (verified against the release).
 _GIT_LFS_SHA = {"amd64": "5bb771c12b3dacc535e912d0270a010c209d4da2e63819c5918e3547c2defed9",
                 "arm64": "7e70990e339efab3e793affb919355b548c9a41c5b6bb52d90267bcb84ba4784"}
+# Windows portables of git and 7-Zip: sha256 as published with each release on GitHub.
+MINGIT_VERSION = "2.56.1.2"
+_MINGIT_TAG = "v2.56.1.windows.2"
+_MINGIT = {"x64": ("64-bit", "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"),
+           "aarch64": ("arm64", "84ae1d8b39131a6ad363004a3681cc9fa7490ce8eb82bc4f956fa047a2701caf")}
+SEVENZIP_VERSION = "26.06"
+_7Z_EXTRA_SHA = "396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104"
+_7ZR_SHA = "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc"
 PM_ORDER = ("pacman", "apt-get", "dnf", "zypper")
 
 
@@ -146,7 +156,19 @@ DEPS = {
                     "zypper": ["python3-tk"]}, "info_only_frozen": True},
 }
 if os.name == "nt":                          # Windows has no package manager we can rely on, so
-    DEPS["git-lfs"]["portable"] = "git-lfs"  # offer a no-admin portable download (winget/page remain)
+    for _n in ("git", "git-lfs", "7z"):      # offer a no-admin portable download (winget/page remain)
+        DEPS[_n]["portable"] = _n
+# Not needed on Windows (the Linux host redirect / security-file stand-in) or only for ssh://
+# mirrors, which ask for it themselves: never listed or installed as "missing" there.
+NOT_ON_WINDOWS = ("gcc", "openssl", "rsync")
+
+
+def relevant():
+    """The dependencies worth listing on this OS, git before git-lfs (which needs it)."""
+    names = [n for n in DEPS if os.name != "nt" or n not in NOT_ON_WINDOWS]
+    names.remove("git")
+    names.insert(names.index("git-lfs"), "git")
+    return names
 
 
 def _lfs_ok():
@@ -176,6 +198,7 @@ def is_ok(name, java=None):
 
 
 def missing(names, java=None):
+    _refresh_windows_path()                  # installed by hand while the launcher was open
     return [n for n in names if not is_ok(n, java)[0]]
 
 
@@ -234,8 +257,10 @@ def activate(data_dir):
         for r, dirs, files in os.walk(os.path.join(root, name)):
             bindir = (os.path.basename(r) == "bin"
                       and any(f.split(".")[0] in ("java", "mongod") for f in files))
-            lfsdir = "git-lfs.exe" in files or "git-lfs" in files   # portable git-lfs (no bin/ dir)
-            if bindir or lfsdir:
+            # portable git-lfs / 7-Zip (no bin/ dir); MinGit's cmd/git.exe is the one for PATH
+            tooldir = any(f in files for f in ("git-lfs.exe", "git-lfs", "7za.exe"))
+            gitdir = os.path.basename(r) == "cmd" and "git.exe" in files
+            if bindir or tooldir or gitdir:
                 added.append(r)
                 dirs[:] = []
     path = os.environ.get("PATH", "").split(os.pathsep)
@@ -293,10 +318,51 @@ def resolve_git_lfs():
     return url, _GIT_LFS_SHA[a], name
 
 
-RESOLVERS = {"java": lambda java: resolve_java(java or 21),
+def resolve_git():
+    """(url, sha256, filename) of MinGit, Git for Windows' official no-install .zip for other apps."""
+    arch, sha = _MINGIT[_arch()]
+    name = f"MinGit-{MINGIT_VERSION}-{arch}.zip"
+    return (f"https://github.com/git-for-windows/git/releases/download/{_MINGIT_TAG}/{name}", sha, name)
+
+
+def _7zip_url(name):
+    return f"https://github.com/ip7z/7zip/releases/download/{SEVENZIP_VERSION}/{name}"
+
+
+def resolve_7z():
+    """(url, sha256, filename) of the official standalone 7-Zip console (7za.exe, in a .7z)."""
+    name = f"7z{SEVENZIP_VERSION.replace('.', '')}-extra.7z"
+    return _7zip_url(name), _7Z_EXTRA_SHA, name
+
+
+def _unpack_7z_extra(arc, tmp, dl):
+    """7-Zip's extra package is itself a .7z: unpack it with the official single-file 7zr.exe."""
+    zr = _fetch(_7zip_url("7zr.exe"), _7ZR_SHA, os.path.join(dl, f"7zr-{SEVENZIP_VERSION}.exe"))
+    sub = "arm64" if _arch() == "aarch64" else "x64"
+    r = run_hidden([zr, "e", "-y", "-bd", f"-o{tmp}", arc, f"{sub}/7za.exe", f"{sub}/7za.dll",
+                    "License.txt"], capture_output=True, text=True, errors="replace")
+    if r.returncode or not os.path.isfile(os.path.join(tmp, "7za.exe")):
+        die(f"could not unpack {os.path.basename(arc)}: {(r.stderr or r.stdout).strip()[-300:]}")
+
+
+RESOLVERS = {"git": lambda java: resolve_git(),
+             "7z": lambda java: resolve_7z(),
+             "java": lambda java: resolve_java(java or 21),
              "jdk": lambda java: resolve_java(java or 21, "jdk"),
              "mongodb": lambda java: resolve_mongodb(),
              "git-lfs": lambda java: resolve_git_lfs()}
+
+
+def _fetch(url, sha, path):
+    """Download url to path unless it is already there; refuse a wrong sha256. Returns path."""
+    if not (os.path.isfile(path) and sha256_file(path) == sha):
+        log(f"downloading {url}")
+        download(url, path)
+    got = sha256_file(path)
+    if got != sha:
+        os.remove(path)
+        die(f"{os.path.basename(path)}: sha256 mismatch ({got} != {sha}) — refusing it")
+    return path
 
 
 def install_portable(kind, data_dir, java=None):
@@ -304,14 +370,7 @@ def install_portable(kind, data_dir, java=None):
     dest = os.path.join(deps_dir(data_dir), f"{kind}-{java}" if kind in ("java", "jdk") else kind)
     dl = os.path.join(data_dir, "downloads")
     os.makedirs(dl, exist_ok=True)
-    arc = os.path.join(dl, re.sub(r'[^\w.\-]', '_', name))
-    if not (os.path.isfile(arc) and sha256_file(arc) == sha):
-        log(f"downloading {url}")
-        download(url, arc)
-    got = sha256_file(arc)
-    if got != sha:
-        os.remove(arc)
-        die(f"{name}: sha256 mismatch ({got} != {sha}) — refusing it")
+    arc = _fetch(url, sha, os.path.join(dl, re.sub(r'[^\w.\-]', '_', name)))
     tmp = dest + ".new"
     rmtree(tmp)                          # clears read-only files (Windows) instead of leaving them
     os.makedirs(tmp)
@@ -323,6 +382,8 @@ def install_portable(kind, data_dir, java=None):
                 if p.startswith(("/", "\\")) or ".." in p.replace("\\", "/").split("/") or ":" in p:
                     die(f"{name}: unsafe entry {p!r}")
             z.extractall(tmp)
+    elif name.endswith(".7z"):
+        _unpack_7z_extra(arc, tmp, dl)
     else:
         with tarfile.open(arc, "r:*") as t:
             t.extractall(tmp, filter="data")
@@ -393,7 +454,13 @@ def _refresh_windows_path():
 def ensure(names, data_dir, java=None, yes=False, what="this step"):
     """Make sure every dependency in `names` is present, offering installs (each only after an
     explicit yes). Dies with a hint for anything still missing."""
+    names = list(names)
+    if "git-lfs" in names:                   # git-lfs can't work (or be detected) without git
+        names = [n for n in names if n != "git"]
+        names.insert(names.index("git-lfs"), "git")
     for name in missing(names, java):
+        if is_ok(name, java)[0]:             # came with one installed just before (git -> git-lfs)
+            continue
         d = DEPS[name]
         if name == "tk" and frozen():
             continue
@@ -433,8 +500,10 @@ def ensure(names, data_dir, java=None, yes=False, what="this step"):
                 + ("" if offered else " (nothing could be offered automatically)"))
 
 
-def report(names=tuple(DEPS), java=None):  # noqa: B008
-    """[(name, ok, detail, hint)] for the Settings page / `deps` CLI."""
+def report(names=None, java=None):
+    """[(name, ok, detail, hint)] for the Settings page / `deps` CLI (default: relevant())."""
+    _refresh_windows_path()
+    names = relevant() if names is None else names
     out = []
     for n in names:
         okk, det = is_ok(n, java)

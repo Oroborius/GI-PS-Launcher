@@ -375,9 +375,9 @@ def cmd_deps(a):
     st = _settings(a)
     from . import deps
     if a.action == "install":
-        deps.ensure(a.names or list(deps.DEPS), st.data_dir, java=a.java, yes=a.yes, what="`deps install`")
+        deps.ensure(a.names or deps.relevant(), st.data_dir, java=a.java, yes=a.yes, what="`deps install`")
         return
-    for n, okk, det, hint in deps.report(a.names or list(deps.DEPS), a.java):
+    for n, okk, det, hint in deps.report(a.names or deps.relevant(), a.java):
         print(f"{'OK     ' if okk else 'MISSING'} {n:8} {det if okk else hint}")
 
 

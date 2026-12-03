@@ -339,6 +339,10 @@ Build steps never need a system Python (see *Build steps*); `./gradlew` runs `gr
 without a daemon; a cancelled job kills its whole process tree (`taskkill /T /F`); a folder
 that can't be deleted because a program still holds a file stops the job and names the
 program (`tasklist`). MongoDB missing when a server starts: a portable MongoDB is offered first.
+git, Git LFS, 7-Zip, Java and MongoDB can all be installed by the launcher itself (*Settings →
+Install missing…*): official downloads, sha256-checked, unpacked into its data folder without
+admin rights. winget and the download page are only offered if you decline that. Programs you
+install yourself are found without restarting the launcher.
 
 Every helper process (downloader, git, Java, MongoDB, 7-Zip, the forwarder, the background
 server) starts without a console window; their output goes to the job log / launcher.log. Only
