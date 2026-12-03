@@ -1,0 +1,12 @@
+#!/bin/bash
+# fake wine for tests: records calls in $WINEPREFIX/wine.log
+echo "wine $* | LD_PRELOAD=$LD_PRELOAD" >> "$WINEPREFIX/wine.log"
+case "$1" in
+  wineboot) mkdir -p "$WINEPREFIX/drive_c/windows/system32/drivers" "$WINEPREFIX/drive_c/windows/syswow64"
+            printf 'WINE REGISTRY Version 2\n#arch=win64\n[Software\\\\Foo]\n"a"="b"\n' > "$WINEPREFIX/system.reg"; : > "$WINEPREFIX/user.reg"
+            touch "$WINEPREFIX/drive_c/windows/system32/steam.exe" ;;
+  uninstaller) [ -f "$WINEPREFIX/mono" ] && echo "Wine Mono Runtime" ;;
+  msiexec) touch "$WINEPREFIX/mono" ;;
+  reg) echo "\"$5\"=\"native\"" >> "$WINEPREFIX/user.reg" ;;
+  *) echo "FAKE GAME LAUNCH: $*"; printf '[System\\\\CurrentControlSet\\\\Services\\\\HoYoProtect]\n"x"="y"\n' >> "$WINEPREFIX/system.reg" ;;
+esac
