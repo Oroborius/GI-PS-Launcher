@@ -638,7 +638,7 @@ def server_spec(settings, sid):
     _q = rec.get("questing_enabled")
     quest_cs = ([] if _q is None
                 else [(["server", "game", "gameOptions", "questing", "enabled"], bool(_q))])
-    # Same for the Co-op quests checkbox.
+    # Same for the Seamless Co-op checkbox.
     _cq = rec.get("coop_quests")
     if _cq is not None:
         quest_cs.append((["server", "game", "gameOptions", "questing", "coop"], bool(_cq)))

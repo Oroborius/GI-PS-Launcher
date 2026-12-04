@@ -655,15 +655,15 @@ class Controller:
         log(f"local server {sid}: quest mode {'ON' if enabled else 'OFF'} (restart to apply)")
 
     def server_coop_quests(self, sid):
-        """Current Co-op quests setting for a local server (default off, as in the official game)."""
+        """Current Seamless Co-op setting for a local server (default off, as in the official game)."""
         return bool(sid and self.st.get_server(sid).get("coop_quests"))
 
     def set_server_coop_quests(self, sid, enabled):
-        """Toggle Co-op quests for a local server; applied on next (re)start (saved per server)."""
+        """Toggle Seamless Co-op for a local server; applied on next (re)start (saved per server)."""
         rec = self.st.get_server(sid)
         rec["coop_quests"] = bool(enabled)
         self.st.put_server(sid, rec)
-        log(f"local server {sid}: co-op quests {'ON' if enabled else 'OFF'} (restart to apply)")
+        log(f"local server {sid}: Seamless Co-op {'ON' if enabled else 'OFF'} (restart to apply)")
 
     # ---- per-server config editor (gipsl.serverconfig)
     def _server_patch_config_set(self, rec):

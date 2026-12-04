@@ -60,7 +60,7 @@ class LocalServerTab:
         ttk.Checkbutton(quests, text="Quest Mode", variable=self.quest,
                         command=self.toggle_quest).pack(side="left")
         self.coop_quests = tk.BooleanVar(value=False)
-        ttk.Checkbutton(quests, text="Co-op quests (experimental)", variable=self.coop_quests,
+        ttk.Checkbutton(quests, text="Seamless Co-op (experimental)", variable=self.coop_quests,
                         command=self.toggle_coop_quests).pack(side="left", padx=(12, 0))
         self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
         ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
@@ -155,11 +155,11 @@ class LocalServerTab:
     def toggle_coop_quests(self):
         if not self.pid:
             self.coop_quests.set(False)
-            self.state.set("Select a local server first to toggle Co-op quests.")
+            self.state.set("Select a local server first to toggle Seamless Co-op.")
             return
         on = self.coop_quests.get()
         self.c.set_server_coop_quests(self.pid, on)
-        self.state.set(f"Co-op quests {'enabled' if on else 'disabled'} for this server — restart it "
+        self.state.set(f"Seamless Co-op {'enabled' if on else 'disabled'} for this server — restart it "
                        f"(Stop then Start) to apply."
                        + (" Needs Quest Mode and an up-to-date server build." if on else ""))
 

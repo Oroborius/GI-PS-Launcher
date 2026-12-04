@@ -542,7 +542,7 @@ _rec = dict(st10.get_server(sid10))
 st10.put_server(sid10, dict(_rec, coop_quests=True))
 _cq1 = [v for p, v in LS.server_spec(st10, sid10)["config_set"] if list(p) == _coop]
 st10.put_server(sid10, _rec)
-check("co-op quests: never set leaves the config alone, the checkbox writes questing.coop",
+check("Seamless Co-op: never set leaves the config alone, the checkbox writes questing.coop",
       _cq0 == [] and _cq1 == [True])
 spec10 = dict(LS.server_spec(st10, sid10), mongo_dbpath=None, mongo_new_db=False)
 check("server: an existing server without a database choice never gets an empty mongod",
