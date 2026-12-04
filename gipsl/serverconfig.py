@@ -55,6 +55,9 @@ SECTIONS = [
         _f((*GO, "questing", "sharedLoot"), "Shared Loot", "bool",
            "With Seamless Co-op: drops, chests and gathered items go to everyone. Off = whoever takes "
            "them keeps them."),
+        _f((*GO, "questing", "hostQuests"), "Show host's quests (experimental)", "bool",
+           "With Seamless Co-op: guests see the host's quests and can help with them while they are in "
+           "the host's world. Their own progress doesn't change."),
         _f((*GO, "trialCostumes"), "All costumes available", "bool",
            "Unlock outfits for trial/use."),
         _f((*GO, "fishhookTeleport"), "Fishhook teleport", "bool",
@@ -106,6 +109,7 @@ OFFICIAL_DEFAULTS = {
     (*GO, "questing", "enabled"): True,
     (*GO, "questing", "coop"): False,
     (*GO, "questing", "sharedLoot"): True,
+    (*GO, "questing", "hostQuests"): False,
     (*GO, "trialCostumes"): False,
     (*GO, "fishhookTeleport"): False,
     (*GO, "avatarLimits", "singlePlayerTeam"): 4,

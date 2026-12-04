@@ -552,6 +552,13 @@ for _v in (None, True, False):
 st10.put_server(sid10, _rec)
 check("Shared Loot: never set leaves the config alone, the checkbox writes questing.sharedLoot",
       _sl == [[], [True], [False]])
+_hq = []
+for _v in (None, True, False):
+    st10.put_server(sid10, dict(_rec, host_quests=_v))
+    _hq.append([v for p, v in LS.server_spec(st10, sid10)["config_set"] if p[-1] == "hostQuests"])
+st10.put_server(sid10, _rec)
+check("Show host's quests: never set leaves the config alone, the checkbox writes questing.hostQuests",
+      _hq == [[], [True], [False]])
 spec10 = dict(LS.server_spec(st10, sid10), mongo_dbpath=None, mongo_new_db=False)
 check("server: an existing server without a database choice never gets an empty mongod",
       "never starts an empty database" in err_of(server.ensure_mongo, spec10)

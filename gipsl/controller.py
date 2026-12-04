@@ -677,6 +677,17 @@ class Controller:
         self.st.put_server(sid, rec)
         log(f"local server {sid}: Shared Loot {'ON' if enabled else 'OFF'} (restart to apply)")
 
+    def server_host_quests(self, sid):
+        """Current "Show host's quests" setting (default off; only used with Seamless Co-op)."""
+        return bool(sid and self.st.get_server(sid).get("host_quests"))
+
+    def set_server_host_quests(self, sid, enabled):
+        """Toggle "Show host's quests" for a local server; applied on next (re)start."""
+        rec = self.st.get_server(sid)
+        rec["host_quests"] = bool(enabled)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: Show host's quests {'ON' if enabled else 'OFF'} (restart to apply)")
+
     # ---- per-server config editor (gipsl.serverconfig)
     def _server_patch_config_set(self, rec):
         src = rec.get("source")

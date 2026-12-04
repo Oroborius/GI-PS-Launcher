@@ -645,6 +645,9 @@ def server_spec(settings, sid):
     _sl = rec.get("shared_loot")
     if _sl is not None:
         quest_cs.append((["server", "game", "gameOptions", "questing", "sharedLoot"], bool(_sl)))
+    _hq = rec.get("host_quests")
+    if _hq is not None:
+        quest_cs.append((["server", "game", "gameOptions", "questing", "hostQuests"], bool(_hq)))
     if rec.get("kind") == "built" and rec.get("status") == "not built":
         die(f"local server {sid!r} is not built yet (Local server tab: Build, or "
             f"`server build --from {rec.get('source') or 'SOURCE'}`)")
