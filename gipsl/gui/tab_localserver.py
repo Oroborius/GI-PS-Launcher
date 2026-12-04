@@ -58,10 +58,17 @@ class LocalServerTab:
         quests = ttk.Frame(ctl)
         quests.grid(row=0, column=2, sticky="w", padx=(12, 0))
         ttk.Checkbutton(quests, text="Quest Mode", variable=self.quest,
-                        command=self.toggle_quest).pack(side="left")
+                        command=self.toggle_quest).grid(row=0, column=0, sticky="w")
         self.coop_quests = tk.BooleanVar(value=False)
         ttk.Checkbutton(quests, text="Seamless Co-op (experimental)", variable=self.coop_quests,
-                        command=self.toggle_coop_quests).pack(side="left", padx=(12, 0))
+                        command=self.toggle_coop_quests).grid(row=0, column=1, sticky="w",
+                                                              padx=(12, 0))
+        # only shown while Seamless Co-op is on
+        self.shared_loot = tk.BooleanVar(value=True)
+        self.shared_loot_box = ttk.Checkbutton(quests, text="Shared Loot", variable=self.shared_loot,
+                                               command=self.toggle_shared_loot)
+        self.shared_loot_box.grid(row=1, column=1, sticky="w", padx=(32, 0))
+        self.shared_loot_box.grid_remove()
         self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
         ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
                         command=self.toggle_filter).grid(row=0, column=3, sticky="e")
@@ -130,6 +137,8 @@ class LocalServerTab:
         if sid:
             self.quest.set(self.c.server_questing(sid))
             self.coop_quests.set(self.c.server_coop_quests(sid))
+            self.shared_loot.set(self.c.server_shared_loot(sid))
+            self.show_shared_loot()
         self.log.clear()
         self.tail = self.c.server_log_tail(self.pid, self.hide.get()) if self.pid else None
         if self.tail:
@@ -159,9 +168,24 @@ class LocalServerTab:
             return
         on = self.coop_quests.get()
         self.c.set_server_coop_quests(self.pid, on)
+        self.show_shared_loot()
         self.state.set(f"Seamless Co-op {'enabled' if on else 'disabled'} for this server — restart it "
                        f"(Stop then Start) to apply."
                        + (" Needs Quest Mode and an up-to-date server build." if on else ""))
+
+    def show_shared_loot(self):
+        if self.coop_quests.get():
+            self.shared_loot_box.grid()
+        else:
+            self.shared_loot_box.grid_remove()
+
+    def toggle_shared_loot(self):
+        if not self.pid:
+            return
+        on = self.shared_loot.get()
+        self.c.set_server_shared_loot(self.pid, on)
+        self.state.set(f"Shared Loot {'enabled' if on else 'disabled'} for this server — restart it "
+                       f"(Stop then Start) to apply.")
 
     def version_info(self):
         if not self.pid:

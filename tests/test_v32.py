@@ -544,6 +544,14 @@ _cq1 = [v for p, v in LS.server_spec(st10, sid10)["config_set"] if list(p) == _c
 st10.put_server(sid10, _rec)
 check("Seamless Co-op: never set leaves the config alone, the checkbox writes questing.coop",
       _cq0 == [] and _cq1 == [True])
+_loot = ["server", "game", "gameOptions", "questing", "sharedLoot"]
+_sl = []
+for _v in (None, True, False):
+    st10.put_server(sid10, dict(_rec, shared_loot=_v))
+    _sl.append([v for p, v in LS.server_spec(st10, sid10)["config_set"] if list(p) == _loot])
+st10.put_server(sid10, _rec)
+check("Shared Loot: never set leaves the config alone, the checkbox writes questing.sharedLoot",
+      _sl == [[], [True], [False]])
 spec10 = dict(LS.server_spec(st10, sid10), mongo_dbpath=None, mongo_new_db=False)
 check("server: an existing server without a database choice never gets an empty mongod",
       "never starts an empty database" in err_of(server.ensure_mongo, spec10)

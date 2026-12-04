@@ -50,7 +50,11 @@ SECTIONS = [
         _f((*GO, "questing", "enabled"), "Quest Mode", "bool",
            "Enable the quest system (also on the main toggle in this tab)."),
         _f((*GO, "questing", "coop"), "Seamless Co-op (experimental)", "bool",
-           "Share quests, loot and waypoints with everyone in co-op (also on the main toggle in this tab). Needs Quest Mode."),
+           "Share quests and waypoints with everyone in co-op, and let guests open chests (also on the "
+           "main toggle in this tab). Needs Quest Mode."),
+        _f((*GO, "questing", "sharedLoot"), "Shared Loot", "bool",
+           "With Seamless Co-op: drops, chests and gathered items go to everyone. Off = whoever takes "
+           "them keeps them."),
         _f((*GO, "trialCostumes"), "All costumes available", "bool",
            "Unlock outfits for trial/use."),
         _f((*GO, "fishhookTeleport"), "Fishhook teleport", "bool",
@@ -101,6 +105,7 @@ OFFICIAL_DEFAULTS = {
     (*GO, "energyUsage"): True,
     (*GO, "questing", "enabled"): True,
     (*GO, "questing", "coop"): False,
+    (*GO, "questing", "sharedLoot"): True,
     (*GO, "trialCostumes"): False,
     (*GO, "fishhookTeleport"): False,
     (*GO, "avatarLimits", "singlePlayerTeam"): 4,

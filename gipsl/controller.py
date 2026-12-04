@@ -665,6 +665,18 @@ class Controller:
         self.st.put_server(sid, rec)
         log(f"local server {sid}: Seamless Co-op {'ON' if enabled else 'OFF'} (restart to apply)")
 
+    def server_shared_loot(self, sid):
+        """Current Shared Loot setting for a local server (default on; only used with Seamless Co-op)."""
+        v = self.st.get_server(sid).get("shared_loot") if sid else None
+        return True if v is None else bool(v)
+
+    def set_server_shared_loot(self, sid, enabled):
+        """Toggle Shared Loot for a local server; applied on next (re)start (saved per server)."""
+        rec = self.st.get_server(sid)
+        rec["shared_loot"] = bool(enabled)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: Shared Loot {'ON' if enabled else 'OFF'} (restart to apply)")
+
     # ---- per-server config editor (gipsl.serverconfig)
     def _server_patch_config_set(self, rec):
         src = rec.get("source")
