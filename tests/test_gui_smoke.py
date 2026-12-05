@@ -364,8 +364,8 @@ try:
 except Exception as e:
     import traceback; traceback.print_exc()
     built = False
-check("App builds with all six tabs",
-      built and list(a.tabs) == ["play", "library", "patches", "local", "coop", "settings"])
+check("App builds with all seven tabs",
+      built and list(a.tabs) == ["play", "library", "patches", "local", "coop", "mods", "settings"])
 if built:
     play, lib, srv, loc, sett = (a.tabs[k] for k in ("play", "library", "patches", "local", "settings"))
     console_options = next(call.kwargs for call in text_factory.call_args_list if call.args == (loc.log,))
@@ -393,8 +393,24 @@ if built:
           and tab_map[-1].get("lightcolor") == tab_map[-1].get("darkcolor")
           and ("selected", a.palette["accent"]) in tab_map[-1].get("bordercolor", ()))
     titles = [cl[1].get("text") for cl in a.nb.add.call_args_list]
-    check("tab titles: Play, Game library, Patches, Local server, Co-op, Settings",
-          titles == ["Play", "Game library", "Patches", "Local server", "Co-op", "Settings"])
+    check("tab titles: Play, Game library, Patches, Local server, Co-op, Mods, Settings",
+          titles == ["Play", "Game library", "Patches", "Local server", "Co-op", "Mods", "Settings"])
+    mt = a.tabs["mods"]
+    check("Mods tab: off by default; the checkbox saves the setting",
+          Settings()["mods"] == {"enabled": False} and mt.enabled.get() is False
+          and (mt.enabled.set(True), mt.toggle(), Settings()["mods"]["enabled"])[-1] is True)
+    mt.enabled.set(False)
+    mt.toggle()
+    os.makedirs(os.path.join(st.data_dir, "mods", "gimi", "Mods", "DISABLED_Some Mod"), exist_ok=True)
+    for _ in range(100):
+        mt.refresh()
+        time.sleep(0.05)
+        mt.tick()
+        if getattr(mt, "rows", None):
+            break
+        time.sleep(0.05)
+    check("Mods tab: lists installed mods (disabled one included) without Tk-thread I/O errors",
+          list(getattr(mt, "rows", {})) == ["DISABLED_Some Mod"] and not mt.rows["DISABLED_Some Mod"]["enabled"])
     geo = [cl[0][0] for cl in root.geometry.call_args_list if cl[0]]
     check("Window: remembered size restored, position clamped onto the screen",
           geo and geo[-1] == "1100x760+820+40")

@@ -279,6 +279,15 @@ def start_fpsunlock(wine, env, tool, fps, game_proc, procs, delay=20):
     threading.Thread(target=run, daemon=True, name="fpsunlock").start()
 
 
+def start_modloader(wine, env, mods, game_proc, procs):
+    """Starts the mod loader helper in the game's prefix a few seconds after the game was
+    launched (see mods.start_helper); it stays up for the session."""
+    from . import mods as mods_mod
+    win = lambda p: "Z:" + p.replace("/", "\\")
+    mods_mod.start_helper([wine, mods["helper"]], mods_mod.helper_env(env, mods, win), game_proc,
+                          procs, cwd=os.path.dirname(mods["helper"]))
+
+
 def launch_linux(game, rt, procs, logs, dry_run=False):
     """rt: {runner, prefix, tools, sec_payload, secsrv_port}. Starts the security-file
     stand-in (kept in procs, stopped by the caller), then the game through steam.exe."""
@@ -348,6 +357,8 @@ def launch_linux(game, rt, procs, logs, dry_run=False):
         p = popen_hidden(cmd, cwd=game, env=env, stdout=lf, stderr=subprocess.STDOUT)
         if rt.get("fps_unlock") and rt.get("fpsunlock_exe"):
             start_fpsunlock(wine, env, rt["fpsunlock_exe"], rt["fps_unlock"], p, procs)
+        if rt.get("mods"):
+            start_modloader(wine, env, rt["mods"], p, procs)
         try:
             while p.poll() is None:
                 time.sleep(0.5)
@@ -355,6 +366,12 @@ def launch_linux(game, rt, procs, logs, dry_run=False):
             log("interrupted — killing the game (wineserver -k)")
             run_hidden([ws, "-k"], env=env)
         rc = p.wait()
+    if rt.get("mods"):
+        # the helper never exits on its own and would keep the prefix's wineserver alive
+        for q in list(procs):
+            if q.poll() is None and q.args and q.args[-1] == rt["mods"]["helper"]:
+                q.terminate()
+        run_hidden([ws, "-k"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     log(f"game exited (code {rc})")
     de = os.path.join(game, "driverError.log")
     if os.path.isfile(de):

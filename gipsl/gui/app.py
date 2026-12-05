@@ -1,4 +1,4 @@
-"""Main window: notebook with the five tabs, a resizable job-log pane, a status bar with
+"""Main window: notebook with the tabs, a resizable job-log pane, a status bar with
 progress + Cancel, and the job pump (root.after polling — workers never touch Tk). The window
 is sized to its content (clamped to the screen), centred, and remembers its size/position."""
 import os
@@ -118,12 +118,14 @@ class App:
         from .tab_patches import PatchesTab
         from .tab_localserver import LocalServerTab
         from .tab_coop import CoopTab
+        from .tab_mods import ModsTab
         from .tab_settings import SettingsTab
         self.tabs = {}
         for key, cls, title in (("play", PlayTab, "Play"), ("library", LibraryTab, "Game library"),
                                 ("patches", PatchesTab, "Patches"),
                                 ("local", LocalServerTab, "Local server"),
                                 ("coop", CoopTab, "Co-op"),
+                                ("mods", ModsTab, "Mods"),
                                 ("settings", SettingsTab, "Settings")):
             t = cls(self, self.nb)
             self.nb.add(t.frame, text=title)

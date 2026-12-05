@@ -219,6 +219,10 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
                     f"your server there")
         logs = profiles.client_logs(settings, pid)
         os.makedirs(logs, exist_ok=True)
+        mods = None
+        if (settings["mods"] or {}).get("enabled") and not dry_run:
+            from . import mods as mods_mod
+            mods = mods_mod.launch_info(settings.data_dir)      # None (+ a warning) on failure
         if osname == "linux":
             from .runtime_linux import launch_linux
             rt = dict(profiles.linux_runtime(settings, pid))
@@ -226,10 +230,11 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
             if fps > 0 and not dry_run:
                 from .runtime_linux import ensure_fpsunlock
                 rt.update(fps_unlock=fps, fpsunlock_exe=ensure_fpsunlock(settings.data_dir))
+            rt.update(mods=mods)
             rc = launch_linux(game, rt, procs, logs, dry_run)
         else:
             from .runtime_windows import launch_windows
-            rc = launch_windows(game, dry_run)
+            rc = launch_windows(game, dry_run, mods=mods, procs=procs)
         return rc
     except KeyboardInterrupt:
         return 130

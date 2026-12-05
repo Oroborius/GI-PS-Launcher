@@ -7,7 +7,7 @@ from .common import run_hidden, popen_hidden
 from .common import log
 
 
-def launch_windows(game, dry_run=False, wait=True):
+def launch_windows(game, dry_run=False, wait=True, mods=None, procs=None):
     exe = os.path.join(game, "GenshinImpact.exe")
     if dry_run:
         log(f"dry run: would start {exe}")
@@ -20,6 +20,9 @@ def launch_windows(game, dry_run=False, wait=True):
             raise
         log("the game requires elevation — starting it through the UAC prompt (runas)")
         os.startfile(exe, "runas")
+        if mods:
+            log("mods: the game runs elevated — the mod loader is not started (run the launcher "
+                "as administrator to use mods)")
         if not wait:
             return 0
         # we can't wait on an elevated child: poll for its process instead
@@ -28,6 +31,10 @@ def launch_windows(game, dry_run=False, wait=True):
             time.sleep(3)
         log("game exited")
         return 0
+    if mods and procs is not None:
+        from . import mods as mods_mod
+        mods_mod.start_helper([mods["helper"]], mods_mod.helper_env(os.environ, mods), p, procs,
+                              cwd=os.path.dirname(mods["helper"]))
     if not wait:
         return 0
     rc = p.wait()

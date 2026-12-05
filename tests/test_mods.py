@@ -1,0 +1,216 @@
+"""Mods (gipsl/mods.py): d3dx.ini patching, archive install safety, enable/disable naming,
+GameBanana parsing, mods.json. No network. Run: python3 -I tests/test_mods.py"""
+import contextlib, io, json, os, shutil, sys, tempfile, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+T = tempfile.mkdtemp(prefix="gipsl-mods-")
+os.environ["GIPSL_CONFIG_DIR"] = os.path.join(T, "cfg")
+os.environ["GIPSL_DATA_DIR"] = os.path.join(T, "data")
+from gipsl import mods
+from gipsl.settings import DEFAULTS
+
+ok = fail = 0
+
+
+def check(name, cond):
+    global ok, fail
+    print(("PASS " if cond else "FAIL ") + name, flush=True)
+    ok, fail = ok + bool(cond), fail + (not cond)
+
+
+def dies(fn, *a, **kw):
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            fn(*a, **kw)
+    except SystemExit as e:
+        return e.code not in (0, None)
+    return False
+
+
+def zipped(path, files, links=()):
+    with zipfile.ZipFile(path, "w") as z:
+        for n, data in files.items():
+            z.writestr(n, data)
+        for n, target in links:
+            zi = zipfile.ZipInfo(n)
+            zi.external_attr = 0o120777 << 16
+            z.writestr(zi, target)
+    return path
+
+
+def new_dir():
+    d = tempfile.mkdtemp(dir=T)
+    os.makedirs(mods.mods_folder(d))
+    return d
+
+
+# ---------- d3dx.ini
+STOCK = ("; header\r\n[Loader]\r\n; Target process to load into:\r\ntarget = Other.exe\r\n\r\n"
+         "loader = XXMI Launcher.exe\r\n;launch = old\r\nlaunch = C:\\Games\\GenshinImpact.exe\r\n"
+         "module = d3d11.dll\r\nrequire_admin = true\r\n\r\n[Include]\r\nnamespace = x\r\n")
+p1 = mods.patch_d3dx_ini(STOCK)
+sec = p1.split("[Include]")[0]
+check("ini: [Loader] keys set", all(x in sec for x in (
+    "loader = gipsl-modloader.exe", "target = GenshinImpact.exe", "require_admin = false")))
+check("ini: launch emptied, commented line and other keys kept", "\r\nlaunch =\r\n" in sec
+      and ";launch = old" in sec and "module = d3d11.dll" in sec and "namespace = x" in p1)
+check("ini: idempotent", mods.patch_d3dx_ini(p1) == p1)
+check("ini: CRLF kept", "\n" not in p1.replace("\r\n", ""))
+bare = mods.patch_d3dx_ini("[Hunting]\nx = 1\n")
+check("ini: no [Loader] section gets one", bare.startswith("[Loader]\n") and "launch =" in bare
+      and mods.patch_d3dx_ini(bare) == bare)
+sparse = mods.patch_d3dx_ini("[Loader]\nmodule = d3d11.dll\n\n[Include]\ny = 2\n")
+check("ini: missing keys added inside the section", sparse.index("target = GenshinImpact.exe")
+      < sparse.index("[Include]") and mods.patch_d3dx_ini(sparse) == sparse)
+dup = mods.patch_d3dx_ini("[Loader]\nlaunch = a\nlaunch = b\n")
+check("ini: duplicate keys collapse", dup.count("launch") == 1)
+
+# ---------- names
+check("name: enable/disable", mods.folder_name("Foo", False) == "DISABLED_Foo"
+      and mods.base_name("DISABLED_Foo") == "Foo" and mods.base_name("disabled-Foo") == "Foo"
+      and mods.base_name("DISABLEDFoo") == "Foo" and mods.base_name("Foo") == "Foo"
+      and mods.is_enabled("Foo") and not mods.is_enabled("DISABLED_Foo"))
+check("name: sanitize", mods.sanitize_name("../../evil/x") == "evil_x" and mods.sanitize_name("") == "mod"
+      and mods.sanitize_name("a" * 200) == "a" * 80 and mods.sanitize_name(" .. ") == "mod")
+
+d = new_dir()
+os.makedirs(os.path.join(mods.mods_folder(d), "Foo"))
+open(os.path.join(mods.mods_folder(d), "Foo", "a.ini"), "w").write("x")
+check("enable/disable: renames", mods.set_enabled(d, "Foo", False) == "DISABLED_Foo"
+      and os.path.isdir(os.path.join(mods.mods_folder(d), "DISABLED_Foo")))
+lst = mods.list_mods(d)
+check("list: disabled flag + base name + size", len(lst) == 1 and lst[0]["name"] == "Foo"
+      and not lst[0]["enabled"] and lst[0]["size"] == 1)
+check("enable/disable: back", mods.set_enabled(d, "DISABLED_Foo", True) == "Foo")
+os.makedirs(os.path.join(mods.mods_folder(d), "DISABLED_Foo"))
+check("enable/disable: refuses to clobber", dies(mods.set_enabled, d, "Foo", False))
+check("enable/disable: refuses path-like names", dies(mods.set_enabled, d, "../x", False))
+
+# ---------- archive install
+d = new_dir()
+z = zipped(os.path.join(T, "single.zip"), {"Cool Mod/a.ini": "1", "Cool Mod/tex/b.dds": "22"})
+check("install: single top folder is the mod folder",
+      mods.install_archive(d, z, "ignored") == "Cool Mod"
+      and os.path.isfile(os.path.join(mods.mods_folder(d), "Cool Mod", "tex", "b.dds")))
+check("install: duplicate refused", dies(mods.install_archive, d, z, "x"))
+z = zipped(os.path.join(T, "loose.zip"), {"a.ini": "1", "b/c.dds": "2"})
+check("install: loose files wrapped in a folder named after the mod",
+      mods.install_archive(d, z, "My: Mod?") == "My_ Mod"
+      and os.path.isfile(os.path.join(mods.mods_folder(d), "My_ Mod", "b", "c.dds")))
+z = zipped(os.path.join(T, "back.zip"), {"Win Mod\\x.ini": "1", "Win Mod\\y\\z.ini": "2"})
+check("install: backslash separators from Windows zips", mods.install_archive(d, z, "q") == "Win Mod"
+      and os.path.isfile(os.path.join(mods.mods_folder(d), "Win Mod", "y", "z.ini")))
+for label, files, links in (("zip slip", {"../../evil.txt": "x"}, ()),
+                            ("nested zip slip", {"m/../../evil.txt": "x"}, ()),
+                            ("absolute path", {"/tmp/evil-abs.txt": "x"}, ()),
+                            ("drive path", {"C:/evil.txt": "x"}, ()),
+                            ("symlink", {"m/a.ini": "1"}, (("m/link", "/etc"),))):
+    d2 = new_dir()
+    before = set(os.listdir(T))
+    z = zipped(os.path.join(T, "bad.zip"), files, links)
+    check(f"install: {label} rejected, nothing written",
+          dies(mods.install_archive, d2, z, "bad") and os.listdir(mods.mods_folder(d2)) == []
+          and not os.path.exists(os.path.join(T, "evil.txt")) and not os.path.exists("/tmp/evil-abs.txt")
+          and set(os.listdir(T)) == before | {"bad.zip"})
+    os.remove(os.path.join(T, "bad.zip"))
+check("install: not an archive", dies(mods.install_archive, d, os.path.join(T, "nothere.zip"), "x"))
+open(os.path.join(T, "junk.zip"), "wb").write(b"PKnot a zip at all")
+check("install: broken zip", dies(mods.install_archive, d, os.path.join(T, "junk.zip"), "x"))
+
+# update: replaces, keeps disabled state, old copy goes to the trash
+d = new_dir()
+v1 = zipped(os.path.join(T, "v1.zip"), {"M/a.ini": "old"})
+v2 = zipped(os.path.join(T, "v2.zip"), {"M/a.ini": "new"})
+mods.install_archive(d, v1, "M", meta={"gamebanana": 5, "updated": 10})
+mods.set_enabled(d, "M", False)
+got = mods.install_archive(d, v2, "M", meta={"gamebanana": 5, "updated": 20}, replace="DISABLED_M")
+check("update: new copy installed, still disabled", got == "DISABLED_M"
+      and open(os.path.join(mods.mods_folder(d), got, "a.ini")).read() == "new")
+check("update: old copy in the trash", len(os.listdir(mods.trash_dir(d))) == 1
+      and mods.load_meta(d)["mods"]["M"]["updated"] == 20)
+
+# ---------- remove + mods.json
+d = new_dir()
+mods.install_archive(d, v1, "M", meta={"gamebanana": 5, "file": 9, "version": "1.0", "updated": 10,
+                                       "url": "https://gamebanana.com/mods/5"})
+meta = mods.load_meta(d)
+check("mods.json: round trip", meta["mods"]["M"]["gamebanana"] == 5 and meta["mods"]["M"]["file"] == 9
+      and "installed" in meta["mods"]["M"])
+mods.save_meta(d, meta)
+check("mods.json: stable after save", mods.load_meta(d) == meta)
+open(mods.meta_path(d), "w").write("not json")
+check("mods.json: corrupt file reads as empty", mods.load_meta(d) == {"version": 1, "mods": {}})
+mods.save_meta(d, meta)
+dst = mods.remove_mod(d, "M")
+check("remove: moved to the trash, metadata dropped", os.path.isfile(os.path.join(dst, "a.ini"))
+      and mods.list_mods(d) == [] and "M" not in mods.load_meta(d)["mods"])
+
+# ---------- GameBanana parsing (fixtures captured from the live API, trimmed)
+FIX = os.path.join(HERE, "fixtures", "gamebanana")
+idx = mods.parse_listing(json.load(open(os.path.join(FIX, "index.json"))))
+r0 = idx["records"][0]
+check("gb list: records parsed", len(idx["records"]) == 2 and r0["id"] > 0 and r0["name"]
+      and r0["author"] and r0["likes"] > 0 and r0["updated"] > 0 and idx["total"] > 1000
+      and r0["url"].startswith("https://gamebanana.com/mods/"))
+det = mods.parse_details(json.load(open(os.path.join(FIX, "profile.json"))))
+f0 = det["files"][0]
+check("gb details: fields", det["id"] == 529138 and det["version"] == "7.0.1" and det["updated"] > 0
+      and det["author"] == "ENDcloud" and "<" not in det["license"] and "Creative Commons" in det["license"])
+check("gb details: file", f0["id"] == 1797220 and f0["name"] == "removetransparency_7_0_1.7z"
+      and f0["size"] == 485 and len(f0["md5"]) == 32 and f0["clean"] and f0["av"] == "clean"
+      and f0["url"] == "https://gamebanana.com/dl/1797220")
+hostile = mods.parse_details({"_idRow": 1, "_sName": "x\x00\x1b[31mred" + "y" * 500,
+                              "_sProfileUrl": "javascript:alert(1)",
+                              "_aFiles": [{"_idRow": 2, "_sFile": "../../a.zip", "_sAvResult": "infected",
+                                           "_sDownloadUrl": "https://evil.example/dl/2"},
+                                          {"_idRow": 3, "_sFile": "b.zip", "_sDownloadUrl":
+                                           "https://files.gamebanana.com/b.zip"}]})
+check("gb details: API text treated as data", len(hostile["name"]) <= 200 and "\x00" not in hostile["name"]
+      and "\x1b" not in hostile["name"] and hostile["url"] == "https://gamebanana.com/mods/1"
+      and hostile["files"][0]["name"] == "a.zip" and hostile["files"][0]["url"] == ""
+      and not hostile["files"][0]["clean"] and not hostile["files"][1]["clean"]
+      and hostile["files"][1]["av"] == "not scanned" and hostile["files"][1]["url"])
+mat = mods.parse_listing({"_aRecords": [
+    {"_idRow": 1, "_sName": "a", "_sInitialVisibility": "show", "_bHasContentRatings": False},
+    {"_idRow": 2, "_sName": "b", "_sInitialVisibility": "hide", "_bHasContentRatings": True},
+    {"_idRow": 3, "_sName": "c", "_sInitialVisibility": "warn"},
+    {"_idRow": 4, "_sName": "d"}]})["records"]
+check("gb list: mature flag from GameBanana's ratings/visibility",
+      [r["mature"] for r in mat] == [False, True, True, False])
+check("gb list: junk records skipped", mods.parse_listing({"_aRecords": [{"x": 1}, "s", {"_idRow": 0}]})
+      ["records"] == [])
+
+# ---------- loader state + settings
+d = new_dir()
+check("loader: not installed", not mods.loader_status(d)["ok"] and mods.loader_status(d)["missing"])
+check("settings: mods off by default", DEFAULTS["mods"] == {"enabled": False})
+check("launch_info: failure -> None (game still starts)", (lambda: [
+    setattr(mods, "ensure_loader", lambda *a, **k: mods.die("no network")), mods.launch_info(d)][-1])() is None)
+
+# ---------- helper start: after the delay, output to the log, stopped with the game
+import subprocess, time
+from gipsl import common
+lines = []
+common.log, mods.log = (lambda *a: lines.append(" ".join(map(str, a)))), (lambda *a: lines.append(" ".join(map(str, a))))
+procs, t0 = [], time.time()
+game = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+env = mods.helper_env({"A": "1"}, {"loader": "L", "importer": "I"}, lambda p: "Z:" + p)
+check("helper env: DLL paths + game exe", env["GIPSL_LOADER_DLL"] == "Z:L" and env["GIPSL_IMPORTER_DLL"] == "Z:I"
+      and env["GIPSL_GAME_EXE"] == "GenshinImpact.exe" and env["A"] == "1")
+mods.start_helper([sys.executable, "-c", "print('mod loader: active in the game', flush=True)"], env, game,
+                  procs, delay=1)
+time.sleep(0.3)
+check("helper: not started before the delay", procs == [])
+time.sleep(1.5)
+check("helper: started after the delay, its output is logged",
+      len(procs) == 1 and time.time() - t0 >= 1 and any("mod loader: active in the game" in l for l in lines))
+game.kill()
+procs2 = []
+mods.start_helper([sys.executable, "-c", "pass"], {}, game, procs2, delay=1)
+time.sleep(1.5)
+check("helper: not started when the game already exited", procs2 == [])
+
+shutil.rmtree(T, ignore_errors=True)
+print(f"\n{ok} passed, {fail} failed")
+sys.exit(1 if fail else 0)

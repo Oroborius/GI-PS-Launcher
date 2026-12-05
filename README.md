@@ -373,6 +373,27 @@ caches, logs): `$GIPSL_DATA_DIR`, portable `<app>/data`, `%LOCALAPPDATA%\gi-ps-l
 Verbose server log: start the local server with `GIPSL_SERVER_DEBUG=1` set (it adds `-debugall`;
 every packet, spawn and death is logged — large logs, for bug hunting only).
 
+## Mods
+
+*Mods* tab (off by default): installs an optional mod loader and manages mods for the game.
+
+* **Enable mods** — when on, a launch prepares the loader (downloaded once, sha256-checked, into
+  `<data>/mods/`) and starts a small helper about 6 seconds after the game starts; it stays up for the
+  session and its output goes to the launcher log. If the loader can't be prepared, a warning is
+  logged and the game starts anyway. Nothing is written into the game folder or the Wine prefix.
+  Linux runs the helper in the game's prefix; on Windows it runs natively.
+* **Installed mods** — the folders in `<data>/mods/gimi/Mods/`. Disabling renames a folder with a
+  `DISABLED_` prefix (the loader ignores those); *Remove* moves a mod to `<data>/mods/trash/`.
+  *Install from file...* takes `.zip` (and `.7z`/`.rar` through 7-Zip); unsafe archives (absolute
+  paths, `..`, symlinks) are refused. Reinstalling or repairing the loader never touches `Mods/`.
+* **GameBanana** — search or browse Genshin mods (newest / most liked / recently updated), see a
+  mod's files, scan result and license, and install one. A file whose scan result is not "clean" needs
+  an explicit confirmation. Installed mods remember where they came from (`<data>/mods/mods.json`), so
+  *Check for updates* can flag newer uploads. Requests are few, cached for 10 minutes, and sent with a
+  generic `GI-PS-Launcher/<version>` user agent.
+
+Mods are third-party files and can break after a game update.
+
 ## Tests
 
 ```
@@ -380,6 +401,7 @@ python3 -I tests/test_regression.py
 python3 -I tests/test_v3.py          # + tests/test_v3_live.py (local git repos, fake java/mongod/wine)
 python3 -I tests/test_gui_smoke.py
 python3 -I tests/test_background.py
+python3 -I tests/test_mods.py
 ```
 
 `test_v3.py` also runs `tests/test_v32.py` (content hash, pack for mirror, schema 3, download

@@ -1,0 +1,43 @@
+{
+ "_aMetadata": {
+  "_nRecordCount": 13433,
+  "_bIsComplete": false,
+  "_nPerpage": 20
+ },
+ "_aRecords": [
+  {
+   "_idRow": 434773,
+   "_sName": "Adventure Map+",
+   "_sProfileUrl": "https://gamebanana.com/mods/434773",
+   "_tsDateAdded": 1680046547,
+   "_tsDateModified": 1793779413,
+   "_aSubmitter": {
+    "_idRow": 2182818,
+    "_sName": "DiXiao",
+    "_sProfileUrl": "https://gamebanana.com/members/2182818"
+   },
+   "_aRootCategory": {
+    "_sName": "Other/Misc"
+   },
+   "_nLikeCount": 7081,
+   "_nViewCount": 1486403
+  },
+  {
+   "_idRow": 406659,
+   "_sName": "Remove Transparency Filter (5.0 Update!)",
+   "_sProfileUrl": "https://gamebanana.com/mods/406659",
+   "_tsDateAdded": 1665766598,
+   "_tsDateModified": 1724827599,
+   "_aSubmitter": {
+    "_idRow": 2176153,
+    "_sName": "SilentNightSound",
+    "_sProfileUrl": "https://gamebanana.com/members/2176153"
+   },
+   "_aRootCategory": {
+    "_sName": "Other/Misc"
+   },
+   "_nLikeCount": 6615,
+   "_nViewCount": 1458278
+  }
+ ]
+}

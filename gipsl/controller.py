@@ -928,6 +928,9 @@ class Controller:
     def set_fps_unlock(self, fps):
         self.st.update(fps_unlock=max(0, min(int(fps or 0), 1000)))
 
+    def set_mods_enabled(self, enabled):
+        self.st.update(mods=dict(self.st["mods"] or {}, enabled=bool(enabled)))
+
     def set_tls(self, verify=True, cafile=""):
         self.st.update(tls_verify=bool(verify), tls_cafile=cafile.strip())
 

@@ -1,0 +1,29 @@
+{
+ "_idRow": 529138,
+ "_sName": "RemoveTransparencyFilter for 7.0",
+ "_tsDateUpdated": 1787687198,
+ "_sProfileUrl": "https://gamebanana.com/mods/529138",
+ "_aFiles": [
+  {
+   "_idRow": 1797220,
+   "_sFile": "removetransparency_7_0_1.7z",
+   "_nFilesize": 485,
+   "_tsDateAdded": 1787687084,
+   "_nDownloadCount": 5433,
+   "_sDownloadUrl": "https://gamebanana.com/dl/1797220",
+   "_sMd5Checksum": "baeacc845108e338c398c9c44ade841e",
+   "_sAnalysisState": "done",
+   "_sAnalysisResult": "ok",
+   "_sAnalysisResultVerbose": "File passed preliminary analysis",
+   "_sAvState": "done",
+   "_sAvResult": "clean",
+   "_bIsArchived": false,
+   "_bHasContents": true
+  }
+ ],
+ "_sLicense": "<a rel=\"license\" href=\"http://creativecommons.org/licenses/by-nc-nd/4.0/\"><img alt=\"Creative Commons License\" style=\"border-width:0\" src=\"https://i.creativecommons.org/l/by-nc-nd/4.0/88x31.png\" /></a><br />This work is licensed under a <a rel=\"license\" href=\"http://creativecommons.org/licenses/by-nc-nd/4.0/\">Creative Commons Attribution-NonCommercial-NoDerivs 4.0 Unported License</a>.",
+ "_sVersion": "7.0.1",
+ "_aSubmitter": {
+  "_sName": "ENDcloud"
+ }
+}

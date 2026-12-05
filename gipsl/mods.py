@@ -1,0 +1,655 @@
+"""Mods: an optional mod loader (XXMI libs + GIMI package + a small helper), the user's mod
+folders, archive installs, and a GameBanana client to find and install mods.
+
+Everything lives under <data_dir>/mods/ — nothing is written into the game folder or the Wine
+prefix:
+    mods/gimi/     the importer folder: d3d11.dll + d3dcompiler_47.dll (XXMI) and the GIMI
+                   package (d3dx.ini, Core/, ShaderFixes/, Mods/)
+    mods/loader/   3dmloader.dll (XXMI) and gipsl-modloader.exe (the helper, source in
+                   tools/mod-loader-helper/)
+    mods/trash/    removed mods (moved here, never deleted)
+    mods/mods.json where each installed mod came from (GameBanana id, file, version, date)
+A mod is a folder in gimi/Mods/; a folder whose name starts with DISABLED is ignored by the
+loader, which is how mods are switched off.
+
+No Tk in here: the GUI runs these functions as background jobs."""
+import html, json, math, os, re, shutil, stat, subprocess, threading, time, urllib.error
+import urllib.parse, zipfile
+
+from .common import (archive_problems, check_cancel, die, download, extract_archive, http_open,
+                     log, md5_file, popen_hidden, rmtree)
+
+XXMI_URL = ("https://github.com/SpectrumQT/XXMI-Libs-Package/releases/download/v1.4.4/"
+            "XXMI-PACKAGE-v1.4.4.zip")
+XXMI_SHA256 = "c71edc12547bdeff5f1a5fd2e73e0797d8016f5bc7f9f286f1d58c04dabc5d3d"
+GIMI_URL = ("https://github.com/SilentNightSound/GIMI-Package/releases/download/v8.9.4/"
+            "GIMI-PACKAGE-v8.9.4.zip")
+GIMI_SHA256 = "e78089067e4852ee672f0062e41a1c1d0351ecc421c1fc7cdb90832b0f3f6da8"
+HELPER_URL = ("https://github.com/Oroborius/GI-PS-Launcher/releases/download/"
+              "mod-loader-helper-1/gipsl-modloader.exe")
+HELPER_SHA256 = "94bc840682329f8cb67b44d4eb825b50bf007326cdf9f153f8ef4aea1e40d296"
+HELPER_NAME = "gipsl-modloader.exe"
+GAME_EXE = "GenshinImpact.exe"
+HELPER_DELAY = 6                  # seconds after the game starts (earlier breaks its start)
+DISABLED = "DISABLED"
+MAX_UNPACKED = 4 << 30            # refuse archives that unpack to more than this
+MAX_FILES = 50000
+
+# [Loader] keys of the package's d3dx.ini that point the importer at our helper
+LOADER_INI = (("loader", HELPER_NAME), ("target", GAME_EXE), ("require_admin", "false"),
+              ("launch", ""))
+
+
+# ================================================================= layout
+def mods_root(data_dir):
+    return os.path.join(data_dir, "mods")
+
+
+def importer_dir(data_dir):
+    return os.path.join(mods_root(data_dir), "gimi")
+
+
+def loader_dir(data_dir):
+    return os.path.join(mods_root(data_dir), "loader")
+
+
+def mods_folder(data_dir):
+    return os.path.join(importer_dir(data_dir), "Mods")
+
+
+def trash_dir(data_dir):
+    return os.path.join(mods_root(data_dir), "trash")
+
+
+def meta_path(data_dir):
+    return os.path.join(mods_root(data_dir), "mods.json")
+
+
+def loader_paths(data_dir):
+    return {"loader": os.path.join(loader_dir(data_dir), "3dmloader.dll"),
+            "helper": os.path.join(loader_dir(data_dir), HELPER_NAME),
+            "importer": os.path.join(importer_dir(data_dir), "d3d11.dll"),
+            "compiler": os.path.join(importer_dir(data_dir), "d3dcompiler_47.dll"),
+            "ini": os.path.join(importer_dir(data_dir), "d3dx.ini")}
+
+
+def _marker(data_dir):
+    return os.path.join(mods_root(data_dir), "loader.json")
+
+
+def _wanted():
+    return {"xxmi": XXMI_SHA256, "gimi": GIMI_SHA256, "helper": HELPER_SHA256}
+
+
+# ================================================================= d3dx.ini
+SECTION_RE = re.compile(r'^\s*\[([^\]]*)\]\s*(?:[;#].*)?$')
+
+
+def patch_d3dx_ini(text):
+    """Point the package's [Loader] section at our helper (LOADER_INI), keeping everything
+    else (line endings included). Idempotent: patching patched text returns it unchanged."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(("\n", "\r")):
+        lines[-1] += nl
+    start = end = None
+    for i, ln in enumerate(lines):
+        m = SECTION_RE.match(ln.rstrip("\r\n"))
+        if m is None:
+            continue
+        if start is not None:
+            end = i
+            break
+        if m.group(1).strip().lower() == "loader":
+            start = i
+    if start is None:
+        lines[0:0] = [f"[Loader]{nl}", nl]
+        start, end = 0, 1
+    elif end is None:
+        end = len(lines)
+    for key, val in LOADER_INI:
+        new = (f"{key} = {val}" if val else f"{key} =") + nl
+        pat = re.compile(r'^\s*' + re.escape(key) + r'\s*=', re.I)
+        hits = [i for i in range(start + 1, end) if pat.match(lines[i])]
+        if hits:
+            for i in reversed(hits[1:]):         # a duplicate would make the result ambiguous
+                del lines[i]
+                end -= 1
+            lines[hits[0]] = new
+        else:
+            at = end
+            while at > start + 1 and not lines[at - 1].strip():
+                at -= 1                          # before the section's trailing blank lines
+            lines.insert(at, new)
+            end += 1
+    return "".join(lines)
+
+
+def patch_ini_file(path):
+    with open(path, encoding="utf-8-sig", errors="replace", newline="") as fh:
+        old = fh.read()
+    new = patch_d3dx_ini(old)
+    if new != old:
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(new)
+        return True
+    return False
+
+
+# ================================================================= safe extraction
+def _zip_entries(zf):
+    """The zip's members as 7-Zip-style listing dicts, so common.archive_problems judges them.
+    Windows archivers write '\\' separators: those are normalised first."""
+    out = []
+    for zi in zf.infolist():
+        mode = zi.external_attr >> 16
+        attrs = "lrwxrwxrwx" if stat.S_ISLNK(mode) else (
+            "-rw-r--r--" if stat.S_IFMT(mode) in (0, stat.S_IFREG, stat.S_IFDIR) else "crw-------")
+        out.append({"Path": zi.filename.replace("\\", "/"), "Attributes": attrs,
+                    "Folder": "+" if zi.is_dir() else "-", "Size": str(zi.file_size)})
+    return out
+
+
+def extract_zip(path, dest, only=None):
+    """Extract a zip into dest (made if needed) after refusing unsafe names (absolute paths,
+    '..', links), too many files or an absurd unpacked size. only: a set of member names to
+    extract (others are skipped). Returns the extracted file count."""
+    os.makedirs(dest, exist_ok=True)
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as e:
+        die(f"{os.path.basename(path)}: not a readable zip archive ({e})")
+    with zf:
+        entries = _zip_entries(zf)
+        bad = archive_problems(entries, windows=False)
+        if bad:
+            die(f"{os.path.basename(path)}: refusing to extract unsafe entries: "
+                + ", ".join(f"{n!r} ({w})" for n, w in bad[:5]))
+        if len(entries) > MAX_FILES or sum(zi.file_size for zi in zf.infolist()) > MAX_UNPACKED:
+            die(f"{os.path.basename(path)}: too large to be a mod archive — refusing to unpack it")
+        rd = os.path.realpath(dest)
+        n = 0
+        for zi, e in zip(zf.infolist(), entries):
+            if only is not None and e["Path"] not in only:
+                continue
+            target = os.path.realpath(os.path.join(rd, *e["Path"].split("/")))
+            if target != rd and not target.startswith(rd + os.sep):
+                die(f"{os.path.basename(path)}: {zi.filename!r} would leave the target folder")
+            if e["Folder"] == "+":
+                os.makedirs(target, exist_ok=True)
+                continue
+            check_cancel()
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(zi) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            n += 1
+    return n
+
+
+def _no_links(root):
+    for base, dirs, files in os.walk(root):
+        for n in dirs + files:
+            if os.path.islink(os.path.join(base, n)):
+                die(f"the archive unpacked a symlink ({os.path.join(base, n)}) — refusing it")
+
+
+def _archive_kind(path):
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8)
+    except OSError as e:
+        die(f"cannot read {path}: {e}")
+    return "zip" if head[:2] == b"PK" else "7z"      # 7z, rar and the rest: through 7-Zip
+
+
+# ================================================================= the loader
+def loader_status(data_dir):
+    """{ok, missing: [...], update: bool}: whether the loader is installed and current."""
+    p = loader_paths(data_dir)
+    missing = [k for k, v in p.items() if not os.path.isfile(v)]
+    if not os.path.isdir(os.path.join(importer_dir(data_dir), "Core")):
+        missing.append("Core")
+    try:
+        with open(_marker(data_dir), encoding="utf-8") as fh:
+            have = json.load(fh)
+    except (OSError, ValueError):
+        have = {}
+    stale = have != _wanted()
+    return {"ok": not missing and not stale, "missing": missing, "update": stale and not missing}
+
+
+def _fetch(url, sha, what, data_dir):
+    from .runtime_linux import fetch_verified
+    return fetch_verified(url, sha, os.path.join(data_dir, "downloads", "mods"), what)
+
+
+def ensure_loader(data_dir, force=False):
+    """Download (sha256-checked), unpack and configure the mod loader; a no-op when it is
+    already installed and current. Never touches the Mods folder. Returns the loader paths."""
+    if not force and loader_status(data_dir)["ok"]:
+        patch_ini_file(loader_paths(data_dir)["ini"])        # cheap; keeps old installs right
+        return loader_paths(data_dir)
+    log("mod loader: installing")
+    xxmi = _fetch(XXMI_URL, XXMI_SHA256, "mod loader (XXMI libs)", data_dir)
+    gimi = _fetch(GIMI_URL, GIMI_SHA256, "mod loader (GIMI package)", data_dir)
+    helper = _fetch(HELPER_URL, HELPER_SHA256, "mod loader helper", data_dir)
+    ld, imp = loader_dir(data_dir), importer_dir(data_dir)
+    os.makedirs(ld, exist_ok=True)
+    os.makedirs(imp, exist_ok=True)
+    tmp = os.path.join(mods_root(data_dir), "tmp-loader")
+    rmtree(tmp)
+    try:
+        extract_zip(xxmi, tmp, only={"3dmloader.dll", "d3d11.dll", "d3dcompiler_47.dll"})
+        for name, to in (("3dmloader.dll", ld), ("d3d11.dll", imp), ("d3dcompiler_47.dll", imp)):
+            if not os.path.isfile(os.path.join(tmp, name)):
+                die(f"the XXMI package has no {name}")
+            os.replace(os.path.join(tmp, name), os.path.join(to, name))
+        shutil.copyfile(helper, os.path.join(ld, HELPER_NAME) + ".tmp")
+        os.replace(os.path.join(ld, HELPER_NAME) + ".tmp", os.path.join(ld, HELPER_NAME))
+        rmtree(tmp)
+        extract_zip(gimi, tmp)
+        for item in os.listdir(tmp):
+            dst = os.path.join(imp, item)
+            if item == "Mods" and os.path.isdir(dst):
+                continue                                   # the user's mods stay as they are
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                rmtree(dst)
+            elif os.path.lexists(dst):
+                os.remove(dst)
+            os.replace(os.path.join(tmp, item), dst)
+    finally:
+        rmtree(tmp)
+    os.makedirs(mods_folder(data_dir), exist_ok=True)
+    patch_ini_file(loader_paths(data_dir)["ini"])
+    with open(_marker(data_dir), "w", encoding="utf-8") as fh:
+        json.dump(_wanted(), fh)
+    log(f"mod loader: installed in {mods_root(data_dir)}")
+    return loader_paths(data_dir)
+
+
+def launch_info(data_dir):
+    """What a launch needs to start the loader, or None (a warning is logged) when it can't be
+    prepared — the game is started anyway."""
+    try:
+        p = ensure_loader(data_dir)
+    except (Exception, SystemExit) as e:        # die() raises SystemExit: never block the launch
+        log(f"mods: could not prepare the mod loader ({e}) — starting the game without mods")
+        return None
+    return {"helper": p["helper"], "loader": p["loader"], "importer": p["importer"],
+            "game_exe": GAME_EXE}
+
+
+def helper_env(env, info, to_native=lambda p: p):
+    """Environment of the helper process (to_native: host path -> path the helper sees)."""
+    return dict(env, GIPSL_LOADER_DLL=to_native(info["loader"]),
+                GIPSL_IMPORTER_DLL=to_native(info["importer"]),
+                GIPSL_GAME_EXE=info.get("game_exe") or GAME_EXE)
+
+
+def start_helper(cmd, env, game_proc, procs, cwd=None, delay=HELPER_DELAY):
+    """Start the helper `delay` seconds after the game was launched (earlier breaks the
+    game's start) and keep it running for the session; its output goes to the launcher log.
+    The caller stops everything in procs when the game exits."""
+    def run():
+        t = time.time() + delay
+        while time.time() < t:
+            if game_proc is not None and game_proc.poll() is not None:
+                return
+            time.sleep(0.25)
+        try:
+            p = popen_hidden(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log(f"mods: could not start the mod loader helper ({e})")
+            return
+        procs.append(p)
+        log("mods: mod loader helper started")
+        for line in iter(p.stdout.readline, b""):
+            line = line.decode("utf-8", "replace").strip()
+            if line:
+                log(line)
+        log(f"mods: mod loader helper exited (code {p.wait()})")
+    threading.Thread(target=run, daemon=True, name="modloader").start()
+
+
+# ================================================================= installed mods + metadata
+def base_name(folder):
+    """A mod folder's name without the disabling prefix."""
+    if folder.upper().startswith(DISABLED):
+        folder = folder[len(DISABLED):].lstrip("_- ")
+    return folder or "mod"
+
+
+def is_enabled(folder):
+    return not folder.upper().startswith(DISABLED)
+
+
+def folder_name(base, enabled):
+    return base if enabled else f"{DISABLED}_{base}"
+
+
+def sanitize_name(name):
+    name = re.sub(r"[^\w .()+\-\[\]&'!,]+", "_", str(name or ""))
+    name = re.sub(r"\s+", " ", name).strip(" ._")[:80].strip(" .")
+    return name or "mod"
+
+
+def load_meta(data_dir):
+    try:
+        with open(meta_path(data_dir), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        d = {}
+    mods = d.get("mods") if isinstance(d, dict) else None
+    return {"version": 1, "mods": {k: v for k, v in (mods or {}).items() if isinstance(v, dict)}}
+
+
+def save_meta(data_dir, meta):
+    os.makedirs(mods_root(data_dir), exist_ok=True)
+    tmp = meta_path(data_dir) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1, sort_keys=True)
+    os.replace(tmp, meta_path(data_dir))
+
+
+def _tree_size(path):
+    n = 0
+    for base, _, files in os.walk(path):
+        for f in files:
+            try:
+                n += os.path.getsize(os.path.join(base, f))
+            except OSError:
+                pass
+    return n
+
+
+def list_mods(data_dir, sizes=True):
+    """Folders in Mods/ as [{folder, name, enabled, size, meta}] sorted by name."""
+    root, meta = mods_folder(data_dir), load_meta(data_dir)["mods"]
+    out = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(root, n)
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        b = base_name(n)
+        out.append({"folder": n, "name": b, "enabled": is_enabled(n),
+                    "size": _tree_size(p) if sizes else 0, "meta": meta.get(b) or {}})
+    return sorted(out, key=lambda m: m["name"].lower())
+
+
+def _mod_path(data_dir, folder):
+    if not folder or folder != os.path.basename(folder) or folder in (".", ".."):
+        die(f"not a mod folder name: {folder!r}")
+    p = os.path.join(mods_folder(data_dir), folder)
+    if not os.path.isdir(p) or os.path.islink(p):
+        die(f"no such mod folder: {folder}")
+    return p
+
+
+def set_enabled(data_dir, folder, enabled):
+    """Rename the folder with/without the DISABLED prefix. Returns the new folder name."""
+    p = _mod_path(data_dir, folder)
+    new = folder_name(base_name(folder), enabled)
+    if new == folder:
+        return folder
+    dst = os.path.join(mods_folder(data_dir), new)
+    if os.path.lexists(dst):
+        die(f"cannot rename {folder} to {new}: that folder already exists")
+    os.rename(p, dst)
+    return new
+
+
+def remove_mod(data_dir, folder):
+    """Move a mod to <data>/mods/trash/ (never deleted) and forget its metadata."""
+    p = _mod_path(data_dir, folder)
+    td = trash_dir(data_dir)
+    os.makedirs(td, exist_ok=True)
+    dst = os.path.join(td, f"{time.strftime('%Y%m%d-%H%M%S')}-{folder}")
+    n = 1
+    while os.path.lexists(dst):
+        n += 1
+        dst = os.path.join(td, f"{time.strftime('%Y%m%d-%H%M%S')}-{n}-{folder}")
+    shutil.move(p, dst)
+    meta = load_meta(data_dir)
+    if meta["mods"].pop(base_name(folder), None) is not None:
+        save_meta(data_dir, meta)
+    log(f"mods: moved {folder} to {dst}")
+    return dst
+
+
+def install_archive(data_dir, path, name, meta=None, replace=None):
+    """Install a mod archive (zip, or 7z/rar through 7-Zip) into Mods/. A single top-level
+    folder in the archive becomes the mod folder, otherwise the contents are wrapped in a
+    folder named after the mod. replace: the folder name of an installed mod this one
+    updates (the old copy goes to the trash; its enabled/disabled state is kept). meta: the
+    record kept in mods.json. Returns the new folder name."""
+    os.makedirs(mods_folder(data_dir), exist_ok=True)
+    tmp = os.path.join(mods_root(data_dir), "tmp-install")
+    rmtree(tmp)
+    try:
+        if _archive_kind(path) == "zip":
+            extract_zip(path, tmp)
+        else:
+            from .deps import ensure
+            ensure(["7z"], data_dir, what="unpacking this mod archive")
+            extract_archive(path, tmp)
+        _no_links(tmp)
+        items = [i for i in os.listdir(tmp) if i not in ("__MACOSX", ".DS_Store")]
+        if not items:
+            die(f"{os.path.basename(path)} is empty")
+        if len(items) == 1 and os.path.isdir(os.path.join(tmp, items[0])):
+            src, base = os.path.join(tmp, items[0]), base_name(sanitize_name(items[0]))
+        else:
+            src, base = tmp, base_name(sanitize_name(name))
+        was_on = True
+        if replace:
+            was_on = is_enabled(replace)
+            base = base_name(replace)
+        elif any(os.path.lexists(os.path.join(mods_folder(data_dir), f))
+                 for f in (base, folder_name(base, False))):
+            die(f"a mod named {base!r} is already installed — remove it first")
+        folder = folder_name(base, was_on)
+        if replace:
+            remove_mod(data_dir, replace)
+        shutil.move(src, os.path.join(mods_folder(data_dir), folder))
+    finally:
+        rmtree(tmp)
+    if meta:
+        m = load_meta(data_dir)
+        m["mods"][base] = dict(meta, installed=int(time.time()))
+        save_meta(data_dir, m)
+    log(f"mods: installed {folder}")
+    return folder
+
+
+# ================================================================= GameBanana
+GB_API = "https://gamebanana.com/apiv11"
+GB_GAME = 8552                    # Genshin Impact
+GB_SORTS = (("newest", "Newest", "Generic_Newest"), ("liked", "Most liked", "Generic_MostLiked"),
+            ("updated", "Recently updated", "Generic_LatestModified"))
+GB_TTL = 600                      # seconds a list/search response is reused
+GB_GAP = 1.0                      # minimum seconds between requests that hit the network
+_gb_cache, _gb_lock, _gb_last = {}, threading.Lock(), [0.0]
+
+
+def _clean(v, limit=200):
+    """API text is data: no control characters, bounded length."""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(v if v is not None else "")).strip()
+    return s[:limit]
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _gb_url_ok(u):
+    h = (urllib.parse.urlsplit(str(u or "")).hostname or "").lower()
+    return str(u).startswith("https://") and (h == "gamebanana.com" or h.endswith(".gamebanana.com"))
+
+
+def _gb_get(url, ttl=GB_TTL):
+    now = time.time()
+    with _gb_lock:
+        hit = _gb_cache.get(url)
+        if hit and ttl and now - hit[0] < ttl:
+            return hit[1]
+        wait = _gb_last[0] + GB_GAP - now
+        if wait > 0:
+            time.sleep(wait)
+        _gb_last[0] = time.time()
+    try:
+        with http_open(url, timeout=30) as r:
+            raw = r.read((8 << 20) + 1)
+        if len(raw) > 8 << 20:
+            die("GameBanana sent an unexpectedly large response")
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        die(f"GameBanana: HTTP {e.code}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        die(f"GameBanana: {e}")
+    if not isinstance(data, dict):
+        die("GameBanana: unexpected response")
+    with _gb_lock:
+        _gb_cache[url] = (time.time(), data)
+    return data
+
+
+def parse_listing(data):
+    """{records: [{id, name, author, likes, views, updated, added, url, category}], total,
+    perpage} from a Mod/Index or Search response."""
+    meta = data.get("_aMetadata") or {}
+    out = []
+    for r in data.get("_aRecords") or []:
+        if not isinstance(r, dict) or not _int(r.get("_idRow")):
+            continue
+        url = r.get("_sProfileUrl")
+        out.append({"id": _int(r["_idRow"]), "name": _clean(r.get("_sName")),
+                    "author": _clean((r.get("_aSubmitter") or {}).get("_sName")),
+                    "likes": _int(r.get("_nLikeCount")), "views": _int(r.get("_nViewCount")),
+                    "updated": _int(r.get("_tsDateModified") or r.get("_tsDateAdded")),
+                    "added": _int(r.get("_tsDateAdded")),
+                    "category": _clean((r.get("_aRootCategory") or {}).get("_sName"), 60),
+                    # GameBanana's own adult/mature flag (hidden or warned on the site by default)
+                    "mature": bool(r.get("_bHasContentRatings"))
+                              or r.get("_sInitialVisibility", "show") not in ("show", None),
+                    "url": url if _gb_url_ok(url) else f"https://gamebanana.com/mods/{_int(r['_idRow'])}"})
+    return {"records": out, "total": _int(meta.get("_nRecordCount")),
+            "perpage": _int(meta.get("_nPerpage")) or len(out) or 1}
+
+
+def gb_list(page=1, sort="newest", query=""):
+    """One page of Genshin mods: a name search (relevance order) when query is given, otherwise
+    the index in the chosen sort (newest / liked / updated)."""
+    page = max(1, int(page))
+    if query.strip():
+        url = (f"{GB_API}/Util/Search/Results?_sSearchString={urllib.parse.quote(query.strip())}"
+               f"&_idGameRow={GB_GAME}&_sModelName=Mod&_nPage={page}")
+    else:
+        key = {k: v for k, _, v in GB_SORTS}.get(sort, GB_SORTS[0][2])
+        url = (f"{GB_API}/Mod/Index?_nPerpage=20&_nPage={page}"
+               f"&_aFilters[Generic_Game]={GB_GAME}&_sSort={key}")
+    res = parse_listing(_gb_get(url))
+    res["pages"] = max(1, math.ceil(res["total"] / res["perpage"])) if res["total"] else 1
+    res["page"] = page
+    return res
+
+
+def _plain(htmltext, limit=400):
+    t = html.unescape(re.sub(r"<[^>]*>", " ", str(htmltext or "")))
+    return _clean(re.sub(r"\s+([.,;:])", r"\1", re.sub(r"\s+", " ", t)), limit)
+
+
+def parse_details(data, mod_id=0):
+    """{id, name, version, updated, license, author, url, files: [{id, name, url, size, md5,
+    av, clean}]} from a ProfilePage response."""
+    files = []
+    for f in data.get("_aFiles") or []:
+        if not isinstance(f, dict) or not _int(f.get("_idRow")):
+            continue
+        av = _clean(f.get("_sAvResult"), 40)
+        url = f.get("_sDownloadUrl")
+        files.append({"id": _int(f["_idRow"]), "name": os.path.basename(_clean(f.get("_sFile"), 120)),
+                      "url": url if _gb_url_ok(url) else "", "size": _int(f.get("_nFilesize")),
+                      "md5": _clean(f.get("_sMd5Checksum"), 32).lower(),
+                      "av": av or "not scanned", "clean": av == "clean",
+                      "added": _int(f.get("_tsDateAdded"))})
+    mid = _int(data.get("_idRow")) or mod_id
+    url = data.get("_sProfileUrl")
+    return {"id": mid, "name": _clean(data.get("_sName")), "version": _clean(data.get("_sVersion"), 40),
+            "updated": _int(data.get("_tsDateUpdated")), "license": _plain(data.get("_sLicense")),
+            "author": _clean((data.get("_aSubmitter") or {}).get("_sName")),
+            "url": url if _gb_url_ok(url) else f"https://gamebanana.com/mods/{mid}",
+            "files": files}
+
+
+def gb_details(mod_id, fresh=False):
+    return parse_details(_gb_get(f"{GB_API}/Mod/{int(mod_id)}/ProfilePage", 0 if fresh else GB_TTL),
+                         int(mod_id))
+
+
+def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None):
+    """Download one file of a GameBanana mod, check its md5 (when given) and install it.
+    A file whose scan result is not 'clean' needs allow_unclean (the GUI asks first)."""
+    d = gb_details(mod_id, fresh=True)
+    f = next((x for x in d["files"] if x["id"] == int(file_id)), None)
+    if f is None or not f["url"]:
+        die("GameBanana: that file is not available any more")
+    if not f["clean"] and not allow_unclean:
+        die(f"{f['name']}: GameBanana's scan result is '{f['av']}' — not installing without confirmation")
+    if f["size"] > 2 << 30:
+        die(f"{f['name']} is {f['size'] >> 20} MiB — too large for a mod")
+    dl = os.path.join(data_dir, "downloads", "mods")
+    os.makedirs(dl, exist_ok=True)
+    dest = os.path.join(dl, f"{d['id']}-{f['id']}-{sanitize_name(f['name'])}")
+    log(f"mods: downloading {f['name']} from GameBanana")
+    try:
+        download(f["url"], dest)
+    except (urllib.error.URLError, OSError) as e:
+        die(f"download failed: {e}")
+    try:
+        if f["md5"] and md5_file(dest) != f["md5"]:
+            die(f"{f['name']}: md5 mismatch — refusing to install it")
+        return install_archive(data_dir, dest, d["name"] or f"gamebanana-{d['id']}", replace=replace,
+                               meta={"gamebanana": d["id"], "file": f["id"], "file_name": f["name"],
+                                     "title": d["name"], "version": d["version"],
+                                     "updated": d["updated"], "url": d["url"]})
+    finally:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+
+
+def check_updates(data_dir):
+    """{base name: details} for tracked GameBanana mods whose page has a newer update than the
+    installed one. One request per tracked mod, so this runs only when asked."""
+    out = {}
+    for base, m in load_meta(data_dir)["mods"].items():
+        if not m.get("gamebanana"):
+            continue
+        check_cancel()
+        d = gb_details(m["gamebanana"], fresh=True)
+        if d["updated"] > _int(m.get("updated")) and d["files"]:
+            out[base] = d
+    return out
+
+
+def gb_update(data_dir, folder, allow_unclean=False):
+    """Install the newest upload of a tracked GameBanana mod over its folder (the old copy goes
+    to the trash). Picks the file with the same name as before, else the first one."""
+    m = load_meta(data_dir)["mods"].get(base_name(folder)) or {}
+    if not m.get("gamebanana"):
+        die(f"{folder} was not installed from GameBanana — nothing to update from")
+    d = gb_details(m["gamebanana"], fresh=True)
+    f = next((x for x in d["files"] if x["name"] == m.get("file_name")), None) or \
+        (d["files"][0] if d["files"] else None)
+    if f is None:
+        die("GameBanana: this mod has no files")
+    return gb_install(data_dir, m["gamebanana"], f["id"], allow_unclean, replace=folder)
