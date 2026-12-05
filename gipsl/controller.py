@@ -678,15 +678,26 @@ class Controller:
         log(f"local server {sid}: Shared Loot {'ON' if enabled else 'OFF'} (restart to apply)")
 
     def server_host_quests(self, sid):
-        """Current "Show host's quests" setting (default off; only used with Seamless Co-op)."""
+        """Current "Show each other's quests" setting (default off; only used with Seamless Co-op)."""
         return bool(sid and self.st.get_server(sid).get("host_quests"))
 
     def set_server_host_quests(self, sid, enabled):
-        """Toggle "Show host's quests" for a local server; applied on next (re)start."""
+        """Toggle "Show each other's quests" for a local server; applied on next (re)start."""
         rec = self.st.get_server(sid)
         rec["host_quests"] = bool(enabled)
         self.st.put_server(sid, rec)
-        log(f"local server {sid}: Show host's quests {'ON' if enabled else 'OFF'} (restart to apply)")
+        log(f"local server {sid}: Show each other's quests {'ON' if enabled else 'OFF'} (restart to apply)")
+
+    def server_full_teams(self, sid):
+        """Current Full teams setting (default off; only used with Seamless Co-op)."""
+        return bool(sid and self.st.get_server(sid).get("full_teams"))
+
+    def set_server_full_teams(self, sid, enabled):
+        """Toggle Full teams for a local server; applied on next (re)start."""
+        rec = self.st.get_server(sid)
+        rec["full_teams"] = bool(enabled)
+        self.st.put_server(sid, rec)
+        log(f"local server {sid}: Full teams {'ON' if enabled else 'OFF'} (restart to apply)")
 
     # ---- per-server config editor (gipsl.serverconfig)
     def _server_patch_config_set(self, rec):

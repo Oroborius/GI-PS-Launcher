@@ -70,11 +70,17 @@ class LocalServerTab:
         self.shared_loot_box.grid(row=1, column=1, sticky="w", padx=(32, 0))
         self.shared_loot_box.grid_remove()
         self.host_quests = tk.BooleanVar(value=False)
-        self.host_quests_box = ttk.Checkbutton(quests, text="Show host's quests (experimental)",
+        self.host_quests_box = ttk.Checkbutton(quests, text="Show each other's quests (experimental)",
                                                variable=self.host_quests,
                                                command=self.toggle_host_quests)
         self.host_quests_box.grid(row=2, column=1, sticky="w", padx=(32, 0))
         self.host_quests_box.grid_remove()
+        self.full_teams = tk.BooleanVar(value=False)
+        self.full_teams_box = ttk.Checkbutton(quests, text="Full teams (experimental)",
+                                              variable=self.full_teams,
+                                              command=self.toggle_full_teams)
+        self.full_teams_box.grid(row=3, column=1, sticky="w", padx=(32, 0))
+        self.full_teams_box.grid_remove()
         self.hide = tk.BooleanVar(value=bool(self.c.st["server_log_filter"]))
         ttk.Checkbutton(ctl, text="Hide SEND:/RECV: packet lines", variable=self.hide,
                         command=self.toggle_filter).grid(row=0, column=3, sticky="e")
@@ -145,6 +151,7 @@ class LocalServerTab:
             self.coop_quests.set(self.c.server_coop_quests(sid))
             self.shared_loot.set(self.c.server_shared_loot(sid))
             self.host_quests.set(self.c.server_host_quests(sid))
+            self.full_teams.set(self.c.server_full_teams(sid))
             self.show_coop_options()
         self.log.clear()
         self.tail = self.c.server_log_tail(self.pid, self.hide.get()) if self.pid else None
@@ -181,7 +188,7 @@ class LocalServerTab:
                        + (" Needs Quest Mode and an up-to-date server build." if on else ""))
 
     def show_coop_options(self):
-        for box in (self.shared_loot_box, self.host_quests_box):
+        for box in (self.shared_loot_box, self.host_quests_box, self.full_teams_box):
             if self.coop_quests.get():
                 box.grid()
             else:
@@ -192,8 +199,17 @@ class LocalServerTab:
             return
         on = self.host_quests.get()
         self.c.set_server_host_quests(self.pid, on)
-        self.state.set(f"Show host's quests {'enabled' if on else 'disabled'} for this server — restart "
+        self.state.set(f"Show each other's quests {'enabled' if on else 'disabled'} for this server — restart "
                        f"it (Stop then Start) to apply."
+                       + (" Needs an up-to-date server build." if on else ""))
+
+    def toggle_full_teams(self):
+        if not self.pid:
+            return
+        on = self.full_teams.get()
+        self.c.set_server_full_teams(self.pid, on)
+        self.state.set(f"Full teams {'enabled' if on else 'disabled'} for this server — restart it "
+                       f"(Stop then Start) to apply."
                        + (" Needs an up-to-date server build." if on else ""))
 
     def toggle_shared_loot(self):
