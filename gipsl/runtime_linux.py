@@ -1,7 +1,7 @@
 """Linux runtime: Wine runner + prefix setup (shared between profiles that use the same
 runner), the security-file stand-in, the LD_PRELOAD host-redirect shim and the steam.exe launch
 chain (what Game.sh does)."""
-import datetime, http.client, os, re, shutil, stat, subprocess, tempfile, time, urllib.error
+import datetime, http.client, os, re, shutil, stat, subprocess, tempfile, threading, time, urllib.error
 from .common import run_hidden, popen_hidden
 
 from .common import (PACKER_ID, python_cmd, contained, die, download, log, port_up, rmtree,
@@ -234,6 +234,51 @@ def preload_path(so):
 
 
 
+FPSUNLOCK_URL = "https://codeberg.org/NelloKudo/fpsunlock/releases/download/1.2.1-test/fpsunlock.exe"
+FPSUNLOCK_SHA256 = "5ca0072194ff3f65610984a6ee0bce4a324624983c6deba330913e14e2093b32"
+
+
+def ensure_fpsunlock(data_dir):
+    """The fpsunlock tool (MIT, by NelloKudo), downloaded once and checked by sha256.
+    Returns its path, or "" (with a logged reason) when it can't be had."""
+    d = os.path.join(data_dir, "tools", "fpsunlock")
+    exe = os.path.join(d, "fpsunlock.exe")
+    if os.path.isfile(exe) and sha256_file(exe) == FPSUNLOCK_SHA256:
+        return exe
+    os.makedirs(d, exist_ok=True)
+    try:
+        download(FPSUNLOCK_URL, exe + ".dl")
+    except BaseException as e:          # die() raises SystemExit: never block the launch
+        log(f"FPS unlock: download failed ({e}) — starting the game without it")
+        return ""
+    if sha256_file(exe + ".dl") != FPSUNLOCK_SHA256:
+        os.remove(exe + ".dl")
+        log("FPS unlock: the downloaded file does not match the expected checksum — not used")
+        return ""
+    os.replace(exe + ".dl", exe)
+    return exe
+
+
+def start_fpsunlock(wine, env, tool, fps, game_proc, procs, delay=20):
+    """Starts the tool once the game has had time to come up; it keeps the cap applied until
+    the game exits (the caller's wineserver -k ends it with the game)."""
+    def run():
+        t = time.time() + delay
+        while time.time() < t:
+            if game_proc.poll() is not None:
+                return
+            time.sleep(0.5)
+        try:
+            p = popen_hidden([wine, tool, str(int(fps))], env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log(f"FPS unlock: could not start ({e})")
+            return
+        procs.append(p)
+        log(f"FPS unlock: cap set to {int(fps)}")
+    threading.Thread(target=run, daemon=True, name="fpsunlock").start()
+
+
 def launch_linux(game, rt, procs, logs, dry_run=False):
     """rt: {runner, prefix, tools, sec_payload, secsrv_port}. Starts the security-file
     stand-in (kept in procs, stopped by the caller), then the game through steam.exe."""
@@ -301,6 +346,8 @@ def launch_linux(game, rt, procs, logs, dry_run=False):
         pass
     with open(glog, "wb") as lf:
         p = popen_hidden(cmd, cwd=game, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        if rt.get("fps_unlock") and rt.get("fpsunlock_exe"):
+            start_fpsunlock(wine, env, rt["fpsunlock_exe"], rt["fps_unlock"], p, procs)
         try:
             while p.poll() is None:
                 time.sleep(0.5)

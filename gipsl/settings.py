@@ -38,6 +38,7 @@ DEFAULTS = {
     "listen": "127.0.0.1:8088",  # what the patch DLL talks to (fixed by the DLL)
     "window": {"geometry": "", "log_height": 0},   # GUI: last window size/position, log pane
     "background": {"mode": "official", "custom": ""},   # GUI art: official | custom | none
+    "fps_unlock": 0,             # Linux: frame rate cap to set in game (0 = leave the game's cap)
 }
 
 

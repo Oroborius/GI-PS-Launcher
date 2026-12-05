@@ -925,6 +925,9 @@ class Controller:
     def set_linux(self, runner="", prefix=""):
         self.st.update(linux={"runner": runner.strip(), "prefix": prefix.strip()})
 
+    def set_fps_unlock(self, fps):
+        self.st.update(fps_unlock=max(0, min(int(fps or 0), 1000)))
+
     def set_tls(self, verify=True, cafile=""):
         self.st.update(tls_verify=bool(verify), tls_cafile=cafile.strip())
 

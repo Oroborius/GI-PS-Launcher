@@ -62,10 +62,17 @@ class SettingsTab:
         ttk.Entry(ca, textvariable=self.cafile).grid(row=0, column=0, sticky="ew")
         ttk.Button(ca, text="Browse...", command=self.browse_ca).grid(row=0, column=1, padx=(6, 0))
         row(f, 7, "Extra CA file (PEM)", ca)
-        ttk.Button(f, text="Save settings", command=self.save).grid(row=8, column=1, sticky="w", pady=8)
+        self.fps = tk.StringVar(value=str(st["fps_unlock"] or 0))
+        if SHOW_LINUX_RUNNER:
+            row(f, 8, "Linux: FPS unlock", ttk.Entry(f, width=8, textvariable=self.fps))
+            WrapLabel(f, text="0 = off. Otherwise the frame rate cap to set while the game runs "
+                              "(e.g. 120). Uses fpsunlock (MIT, codeberg.org/NelloKudo/fpsunlock), "
+                              "downloaded on first use.",
+                      style="Hint.TLabel").grid(row=9, column=1, sticky="ew")
+        ttk.Button(f, text="Save settings", command=self.save).grid(row=10, column=1, sticky="w", pady=8)
 
         ap = ttk.LabelFrame(f, text="Appearance", padding=8)
-        ap.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ap.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ap.columnconfigure(1, weight=1)
         self.bg_mode = tk.StringVar()
         self.bg_custom = tk.StringVar()
@@ -89,7 +96,7 @@ class SettingsTab:
             row=2, column=1, sticky="ew")
 
         where = ttk.LabelFrame(f, text="Where things live", padding=8)
-        where.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        where.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         where.columnconfigure(1, weight=1)
         self.cfg_path = tk.StringVar()
         self.data_path = tk.StringVar()
@@ -109,8 +116,8 @@ class SettingsTab:
                   style="Hint.TLabel").grid(row=0, column=2, sticky="ew")
 
         dp = ttk.LabelFrame(f, text="Dependencies", padding=8)
-        dp.grid(row=11, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
-        f.rowconfigure(11, weight=1)
+        dp.grid(row=13, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+        f.rowconfigure(13, weight=1)
         dp.columnconfigure(0, weight=1)
         dp.rowconfigure(0, weight=1)
         tf, self.deps = scrolled_tree(dp, ("name", "status", "detail"), (90, 80, 420), height=6)
@@ -246,5 +253,10 @@ class SettingsTab:
         self.c.set_library(self.library.get().strip())
         self.c.set_linux(self.runner.get(), self.prefix.get())
         self.c.set_tls(self.tls_verify.get(), self.cafile.get())
+        try:
+            self.c.set_fps_unlock(int(self.fps.get().strip() or 0))
+        except ValueError:
+            self.app.status.set("FPS unlock must be a number (0 = off)")
+            return
         self.app.status.set("settings saved")
         self.app.refresh_all()

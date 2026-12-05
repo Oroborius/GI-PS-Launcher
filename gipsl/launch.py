@@ -221,7 +221,12 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
         os.makedirs(logs, exist_ok=True)
         if osname == "linux":
             from .runtime_linux import launch_linux
-            rc = launch_linux(game, profiles.linux_runtime(settings, pid), procs, logs, dry_run)
+            rt = dict(profiles.linux_runtime(settings, pid))
+            fps = int(settings["fps_unlock"] or 0)
+            if fps > 0 and not dry_run:
+                from .runtime_linux import ensure_fpsunlock
+                rt.update(fps_unlock=fps, fpsunlock_exe=ensure_fpsunlock(settings.data_dir))
+            rc = launch_linux(game, rt, procs, logs, dry_run)
         else:
             from .runtime_windows import launch_windows
             rc = launch_windows(game, dry_run)
