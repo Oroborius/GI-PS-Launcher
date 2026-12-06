@@ -24,6 +24,8 @@ def day(ts):
         return ""
 
 
+NEXUS_URL = "https://www.nexusmods.com/genshinimpact/mods/"
+
 class ModsTab:
     def __init__(self, app, nb):
         self.app, self.c = app, app.c
@@ -112,6 +114,12 @@ class ModsTab:
         ttk.Button(ab, text="Install selected file", command=self.install_selected).grid(
             row=0, column=0)
         ttk.Button(ab, text="Open page", command=self.open_page).grid(row=0, column=1, padx=6)
+        # Nexus Mods only allows downloads through its website: browse there, then
+        # "Install from file..." above.
+        ttk.Button(ab, text="Browse Nexus Mods", command=lambda: webbrowser.open(NEXUS_URL)).grid(
+            row=0, column=2)
+        ttk.Label(ab, text="(download there, then use Install from file...)").grid(
+            row=0, column=3, padx=(6, 0))
         self.first_browse = True
 
     # ---- local state (worker thread -> tick)
