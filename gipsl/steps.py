@@ -162,7 +162,10 @@ def candidate_urls(url):
     m = re.fullmatch(r'https://' + re.escape(PRIMARY_HOST) + r'/oroborius/([^/\s]+?)(?:\.git)?/?',
                      url or "", re.I)
     if m:
-        return [(f"{MIRROR_BASE}/{m.group(1)}", True), (url, False)]
+        gh = f"{MIRROR_BASE}/{m.group(1)}"
+        # GitHub is the primary home now: its own commit ids first, then (for installs pinned to an
+        # old forgejo commit) its fj/<sha> tags, and forgejo itself only as the last resort.
+        return [(gh, False), (gh, True), (url, False)]
     return [(url, False)]
 
 
@@ -227,8 +230,16 @@ def commit_subjects(repo, old, limit=30):
     return lines
 
 
-def _fallback_log(url, next_url):
-    log(f"fetching {url} failed — trying {next_url}")
+def _fallback_log(url, next_url, why=""):
+    first = next((ln.strip() for ln in (why or "").splitlines() if ln.strip()), "")
+    if next_url == url:
+        log(f"{url}: commit not found by its own id ({first or 'missing'}) — trying the old forgejo id")
+    else:
+        log(f"fetching {url} failed{f' ({first})' if first else ''} — trying {next_url}")
+
+
+def _has_commit(repo, sha):
+    return not _git(repo, ["rev-parse", "-q", "--verify", f"{sha}^{{commit}}"]).returncode
 
 
 def git_fetch(url, ref, dest, label="git"):
@@ -248,9 +259,12 @@ def git_fetch(url, ref, dest, label="git"):
     run(["config", "core.autocrlf", "false"])
     run(["remote", "add", "origin", url])
     cands = candidate_urls(url)
+    last_err = ""
     for i, (u, mir) in enumerate(cands):
+        if mir and not (ref and SHA40.fullmatch(ref)):
+            continue                     # the fj/<sha> attempt only differs for a pinned commit
         if i:
-            _fallback_log(cands[i - 1][0], u)
+            _fallback_log(cands[i - 1][0], u, last_err)
         run(["remote", "set-url", "origin", u])
         want = mirror_ref(ref, mir) or "HEAD"
         rc, tail = git_progress(tmp, ["fetch", "--progress", "--depth", "1", "--no-tags", "origin",
@@ -263,10 +277,11 @@ def git_fetch(url, ref, dest, label="git"):
             rc2, tail2 = git_progress(tmp, ["fetch", "--progress", "--no-tags", "origin",
                                             "+refs/heads/*:refs/remotes/origin/*",
                                             "+refs/tags/*:refs/tags/*"], label)
-            if rc2 == 0:
+            if rc2 == 0 and _has_commit(tmp, ref):
                 r, target = _R(0), ref
         if not r.returncode:
             break
+        last_err = r.stderr
         if i == len(cands) - 1:
             die(f"git fetch {u} {want} failed: {r.stderr.strip()}")
     rc, tail = git_progress(tmp, ["-c", "advice.detachedHead=false", "checkout", "--progress",
@@ -350,9 +365,12 @@ def git_peek_file(url, ref, relpath, workdir):
     if run(["init", "-q"]).returncode:
         die("git init failed")
     cands = candidate_urls(url)
+    last_err = ""
     for i, (u, mir) in enumerate(cands):
+        if mir and not (ref and SHA40.fullmatch(ref)):
+            continue
         if i:
-            _fallback_log(cands[i - 1][0], u)
+            _fallback_log(cands[i - 1][0], u, last_err)
         want = mirror_ref(ref, mir) or "HEAD"
         r = run(["fetch", "-q", "--depth", "1", "--filter=blob:none", "--no-tags", "--", u, want])
         if r.returncode and ref and not mir and not is_conn_error(r.stderr) \
@@ -360,10 +378,13 @@ def git_peek_file(url, ref, relpath, workdir):
             r = run(["fetch", "-q", "--filter=blob:none", "--no-tags", "--", u,
                      "+refs/heads/*:refs/remotes/o/*"])
             commit = ref
+            if not r.returncode and not _has_commit(workdir, ref):
+                r = _R(1, f"{ref} is not on {u}")
         else:
             commit = "FETCH_HEAD"
         if not r.returncode:
             break
+        last_err = r.stderr
         if i == len(cands) - 1:
             die(f"git fetch {u} {want} failed: {r.stderr.strip()}")
     c = run(["rev-parse", "--verify", commit + "^{commit}"])
@@ -383,9 +404,12 @@ def git_clone_full(url, dest, ref, commit=None):
     """Full clone (all history) for a profile's repo; then check out `commit` (pinned by the
     validation step) or ref. An existing clone is updated with fetch. Returns HEAD."""
     cands = candidate_urls(url)
+    last_err = ""
     for i, (u, mir) in enumerate(cands):
+        if mir and not (commit and SHA40.fullmatch(commit)):
+            continue
         if i:
-            _fallback_log(cands[i - 1][0], u)
+            _fallback_log(cands[i - 1][0], u, last_err)
         if os.path.isdir(os.path.join(dest, ".git")):
             r = _git(dest, ["fetch", "-q", "--tags", "--force", "--", u,
                             "+refs/heads/*:refs/remotes/origin/*"])
@@ -399,8 +423,12 @@ def git_clone_full(url, dest, ref, commit=None):
         if not r.returncode and mir and commit and SHA40.fullmatch(commit) and _git(
                 dest, ["rev-parse", "-q", "--verify", f"refs/tags/fj/{commit.lower()}^{{commit}}"]).returncode:
             r = _R(1, f"{u}: pinned commit {commit} is not on the mirror")   # older pin: try forgejo
+        elif not r.returncode and not mir and commit and SHA40.fullmatch(commit) \
+                and not _has_commit(dest, commit):
+            r = _R(1, f"pinned commit {commit} is not on {u}")      # an old forgejo id: try its fj tag
         if not r.returncode:
             break
+        last_err = r.stderr
         if i == len(cands) - 1:
             die(f"git {'fetch' if os.path.isdir(os.path.join(dest, '.git')) else 'clone'} "
                 f"{u} failed: {r.stderr.strip()}")

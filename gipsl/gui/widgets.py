@@ -23,6 +23,10 @@ def mono_font(root=None, size=None):
                     return (fam, size or 10)
         except (tk.TclError, AttributeError, TypeError, RuntimeError):
             pass
+    else:
+        fam = _linux_mono_family(root)
+        if fam:                           # the system "monospace" draws Latin text double-width
+            return (fam, size or _fixed_size(root))
     if size is not None:
         try:
             fam = tkfont.nametofont("TkFixedFont", root=root).actual("family")
@@ -31,6 +35,52 @@ def mono_font(root=None, size=None):
         except (tk.TclError, AttributeError, TypeError, RuntimeError):
             pass
     return "TkFixedFont"
+
+
+# Tried in order when the system's "monospace" font is unusable for Latin text.
+LINUX_MONO_FAMILIES = ("DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Hack", "Ubuntu Mono",
+                       "Source Code Pro", "Fira Mono", "JetBrains Mono", "Cascadia Mono",
+                       "Nimbus Mono PS", "Courier New", "FreeMono")
+_mono_pick = {}
+
+
+def _fixed_size(root):
+    try:
+        s = int(tkfont.nametofont("TkFixedFont", root=root).actual("size"))
+        return s if s else 10
+    except (tk.TclError, AttributeError, TypeError, ValueError, RuntimeError):
+        return 10
+
+
+def _latin_mono_ok(font):
+    """A usable Latin monospace font: 'i' and 'M' are the same width, and that width is a normal
+    half-cell, not the full-width cell some CJK fonts use (which spreads every letter apart)."""
+    try:
+        wi, wm = font.measure("i"), font.measure("M")
+        ls = font.metrics("linespace")
+        return wi == wm and 0 < wm <= ls * 0.75
+    except (tk.TclError, AttributeError, TypeError, RuntimeError):
+        return True                       # can't tell: keep the default
+
+
+def _linux_mono_family(root):
+    """None while TkFixedFont renders fine; otherwise the first installed, usable family from
+    LINUX_MONO_FAMILIES (None if there is none). Decided once per process."""
+    if "fam" in _mono_pick:
+        return _mono_pick["fam"]
+    pick = None
+    try:
+        if not _latin_mono_ok(tkfont.nametofont("TkFixedFont", root=root)):
+            have = {f.lower(): f for f in tkfont.families(root) if isinstance(f, str)}
+            for want in LINUX_MONO_FAMILIES:
+                fam = have.get(want.lower())
+                if fam and _latin_mono_ok(tkfont.Font(root=root, family=fam, size=10)):
+                    pick = fam
+                    break
+    except (tk.TclError, AttributeError, TypeError, RuntimeError):
+        pick = None
+    _mono_pick["fam"] = pick
+    return pick
 
 
 class LogPane(ttk.Frame):
