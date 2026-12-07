@@ -13,10 +13,12 @@ A mod is a folder in gimi/Mods/; a folder whose name starts with DISABLED is ign
 loader, which is how mods are switched off.
 
 No Tk in here: the GUI runs these functions as background jobs."""
+from datetime import datetime, timedelta, timezone
+
 import collections, html, json, math, os, re, shutil, stat, subprocess, threading, time, urllib.error
 import urllib.parse, urllib.request, zipfile
 
-from .common import (archive_problems, check_cancel, die, download, extract_archive, http_open,
+from .common import (archive_problems, check_cancel, confirm, die, download, extract_archive, http_open,
                      http_request, log, md5_file, popen_hidden, rmtree)
 
 XXMI_URL = ("https://github.com/SpectrumQT/XXMI-Libs-Package/releases/download/v1.4.4/"
@@ -601,6 +603,95 @@ def gb_image(url):
     return raw
 
 
+# Official global update days (UTC+8), not a projected six-week schedule.
+# 2.7 was delayed; 3.0–3.2 lasted five weeks; Luna I–VIII are 6.0–6.7.
+# Sources: https://www.hoyolab.com/article/6947169 (3.0–3.3),
+# https://www.hoyolab.com/article/40794982 (Luna I),
+# https://www.hoyolab.com/article/46078812 (7.0), and official update notices.
+GENSHIN_RELEASES = {
+    "1.0": "2020-09-28", "1.1": "2020-11-11", "1.2": "2020-12-23",
+    "1.3": "2021-02-03", "1.4": "2021-03-17", "1.5": "2021-04-28", "1.6": "2021-06-09",
+    "2.0": "2021-07-21", "2.1": "2021-09-01", "2.2": "2021-10-13",
+    "2.3": "2021-11-24", "2.4": "2022-01-05", "2.5": "2022-02-16",
+    "2.6": "2022-03-30", "2.7": "2022-05-31", "2.8": "2022-07-13",
+    "3.0": "2022-08-24", "3.1": "2022-09-28", "3.2": "2022-11-02",
+    "3.3": "2022-12-07", "3.4": "2023-01-18", "3.5": "2023-03-01",
+    "3.6": "2023-04-12", "3.7": "2023-05-24", "3.8": "2023-07-05",
+    "4.0": "2023-08-16", "4.1": "2023-09-27", "4.2": "2023-11-08",
+    "4.3": "2023-12-20", "4.4": "2024-01-31", "4.5": "2024-03-13",
+    "4.6": "2024-04-24", "4.7": "2024-06-05", "4.8": "2024-07-17",
+    "5.0": "2024-08-28", "5.1": "2024-10-09", "5.2": "2024-11-20",
+    "5.3": "2025-01-01", "5.4": "2025-02-12", "5.5": "2025-03-26",
+    "5.6": "2025-05-07", "5.7": "2025-06-18", "5.8": "2025-07-30",
+    "6.0": "2025-09-10", "6.1": "2025-10-22", "6.2": "2025-12-03",
+    "6.3": "2026-01-14", "6.4": "2026-02-25", "6.5": "2026-04-08",
+    "6.6": "2026-05-20", "6.7": "2026-07-01",
+    "7.0": "2026-08-12", "7.1": "2026-09-23", "7.2": "2026-11-04",
+}
+_GAME_VERSION = re.compile(r"(?<![\d.])([1-9])\.([0-9x])(?!\d|\.\d|[a-z])", re.I)
+
+
+def mod_target_version(record_or_details):
+    """Return (X.Y, text/date) or ('', ''). Accept raw API or parsed records.
+
+    Explicit 'for X.Y' / 'X.Y data' compatibility beats other contextual numbers:
+    Adventure Map+ '7.2 (7.0 data)' targets 7.0, not its own 7.2 release.
+    Otherwise choose the highest contextual version, ignoring bare mod versions and
+    three-component numbers. 'for 4.x' means the family's minimum, 4.0.
+    Date fallback is an estimate using the official update day in UTC+8.
+    """
+    r = record_or_details
+    if (r.get('target_source') in ('text', 'date')
+            and _GAME_VERSION.fullmatch(str(r.get('target_version', '')))):
+        return r['target_version'], r['target_source']
+    name = r.get('_sName') or r.get('name') or r.get('title') or ''
+    # Index/Search/ProfilePage expose _sVersion (the mod's release), but no
+    # separate game-version/compatibility field in the live API (2026-12-07).
+    texts = [name, r.get('_sVersion') or r.get('version') or '',
+             r.get('_sDescription') or r.get('description') or r.get('_sText') or '']
+    files = r.get('_aFiles') or r.get('files') or []
+    texts += [f.get('_sFile') or f.get('name') or '' for f in files if isinstance(f, dict)]
+    explicit, contextual = [], []
+    for i, value in enumerate(texts):
+        text = _plain(value, 400).lower().replace("_", " ")
+        for m in _GAME_VERSION.finditer(text):
+            v = (int(m[1]), 0 if m[2] == 'x' else int(m[2]))
+            before, after = text[:m.start()], text[m.end():]
+            if (re.search(r"\b(?:for|compatible with|works with)\s+v?$", before)
+                    or re.match(r"\s*(?:data|compatibility)\b", after)):
+                explicit.append(v)
+            elif (re.search(r"\b(?:genshin(?: impact)?|gi|update|patch|fix)\s*[-: ]*v?$", before)
+                  or re.match(r"\s*[-: ]*(?:update|patch|fix)\b", after)
+                  or (i == 0 and before.rfind('(') > before.rfind(')')
+                      and ')' in after)):
+                contextual.append(v)
+    hits = explicit or contextual
+    if hits:
+        return '.'.join(map(str, max(hits))), 'text'
+    ts = (r.get('_tsDateUpdated') or r.get('_tsDateModified') or r.get('updated')
+          or r.get('_tsDateAdded') or r.get('added'))
+    try:
+        day = datetime.fromtimestamp(float(ts), timezone(timedelta(hours=8))).date().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return '', ''
+    live = [v for v, date in GENSHIN_RELEASES.items() if date <= day]
+    return (live[-1], 'date') if live else ('', '')
+
+
+def _target_fields(record):
+    version, source = mod_target_version(record)
+    return {"target_version": version, "target_source": source}
+
+
+def target_is_newer(target, game_version):
+    """Unknown game versions never warn; compare major/minor numerically."""
+    def pair(value):
+        m = re.fullmatch(r"([1-9])\.(\d+)(?:\.\d+)?", str(value or ''))
+        return (int(m[1]), int(m[2])) if m else None
+    a, b = pair(target), pair(game_version)
+    return a is not None and b is not None and a > b
+
+
 def parse_listing(data):
     """{records: [{id, name, author, likes, views, updated, added, url, category,
     thumbnail, preview, mature}], total, perpage} from a Mod/Index or Search response."""
@@ -613,7 +704,8 @@ def parse_listing(data):
         out.append({"id": _int(r["_idRow"]), "name": _clean(r.get("_sName")),
                     "author": _clean((r.get("_aSubmitter") or {}).get("_sName")),
                     "likes": _int(r.get("_nLikeCount")), "views": _int(r.get("_nViewCount")),
-                    "updated": _int(r.get("_tsDateModified") or r.get("_tsDateAdded")),
+                    "updated": _int(r.get("_tsDateUpdated") or r.get("_tsDateModified") or r.get("_tsDateAdded")),
+                    **_target_fields(r),
                     "added": _int(r.get("_tsDateAdded")),
                     "category": _clean((r.get("_aRootCategory") or {}).get("_sName"), 60),
                     # GameBanana's own adult/mature flag (hidden or warned on the site by default)
@@ -664,7 +756,8 @@ def parse_details(data, mod_id=0):
     mid = _int(data.get("_idRow")) or mod_id
     url = data.get("_sProfileUrl")
     return {"id": mid, "name": _clean(data.get("_sName")), "version": _clean(data.get("_sVersion"), 40),
-            "updated": _int(data.get("_tsDateUpdated")), "license": _plain(data.get("_sLicense")),
+            "updated": _int(data.get("_tsDateUpdated") or data.get("_tsDateModified") or data.get("_tsDateAdded")),
+            **_target_fields(data), "license": _plain(data.get("_sLicense")),
             "author": _clean((data.get("_aSubmitter") or {}).get("_sName")),
             "url": url if _gb_url_ok(url) else f"https://gamebanana.com/mods/{mid}",
             "files": files}
@@ -675,7 +768,7 @@ def gb_details(mod_id, fresh=False):
                          int(mod_id))
 
 
-def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None):
+def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None, game_version=""):
     """Download one file of a GameBanana mod, check its md5 (when given) and install it.
     A file whose scan result is not 'clean' needs allow_unclean (the GUI asks first)."""
     d = gb_details(mod_id, fresh=True)
@@ -684,6 +777,11 @@ def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None):
         die("GameBanana: that file is not available any more")
     if not f["clean"] and not allow_unclean:
         die(f"{f['name']}: GameBanana's scan result is '{f['av']}' — not installing without confirmation")
+    if target_is_newer(d.get("target_version"), game_version):
+        estimate = " (estimated from update date)" if d.get("target_source") == "date" else ""
+        game = '.'.join(game_version.split('.')[:2])
+        if not confirm(f"Made for {d['target_version']}{estimate}, your game is {game}; install anyway?", False):
+            die("Mod installation cancelled")
     if f["size"] > 2 << 30:
         die(f"{f['name']} is {f['size'] >> 20} MiB — too large for a mod")
     dl = os.path.join(data_dir, "downloads", "mods")
@@ -700,7 +798,9 @@ def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None):
         return install_archive(data_dir, dest, d["name"] or f"gamebanana-{d['id']}", replace=replace,
                                meta={"gamebanana": d["id"], "file": f["id"], "file_name": f["name"],
                                      "title": d["name"], "version": d["version"],
-                                     "updated": d["updated"], "url": d["url"]})
+                                     "updated": d["updated"], "url": d["url"],
+                                     "target_version": d["target_version"],
+                                     "target_source": d["target_source"]})
     finally:
         try:
             os.remove(dest)
@@ -722,7 +822,7 @@ def check_updates(data_dir):
     return out
 
 
-def gb_update(data_dir, folder, allow_unclean=False):
+def gb_update(data_dir, folder, allow_unclean=False, game_version=""):
     """Install the newest upload of a tracked GameBanana mod over its folder (the old copy goes
     to the trash). Picks the file with the same name as before, else the first one."""
     m = load_meta(data_dir)["mods"].get(base_name(folder)) or {}
@@ -733,4 +833,4 @@ def gb_update(data_dir, folder, allow_unclean=False):
         (d["files"][0] if d["files"] else None)
     if f is None:
         die("GameBanana: this mod has no files")
-    return gb_install(data_dir, m["gamebanana"], f["id"], allow_unclean, replace=folder)
+    return gb_install(data_dir, m["gamebanana"], f["id"], allow_unclean, replace=folder, game_version=game_version)

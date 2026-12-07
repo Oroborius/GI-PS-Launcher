@@ -47,6 +47,50 @@ def new_dir():
     return d
 
 
+# ---------- game compatibility: own mod versions are not game compatibility
+from datetime import datetime, timedelta, timezone
+TZ = timezone(timedelta(hours=8))
+def stamp(day):
+    return datetime.fromisoformat(day).replace(tzinfo=TZ).timestamp()
+
+for record, expected in [
+    ({"_sName": "Remove Transparency Filter (5.0 Update!)"}, ("5.0", "text")),
+    ({"name": "TexFx - 1.066 (Genshin 6.6)"}, ("6.6", "text")),
+    ({"_sName": "Adventure Map+", "_sVersion": "7.2 (7.0 data)"}, ("7.0", "text")),
+    ({"name": "Adventure Map+", "version": "7.2 (for 7.0)"}, ("7.0", "text")),
+    ({"name": "signature gliders v2.1.2", "updated": stamp("2026-06-01")}, ("6.6", "date")),
+    ({"name": "TexFx 1.066", "version": "v2.1.2"}, ("", "")),
+    ({"name": "gliders v6.6 fix / patch 7.2"}, ("7.2", "text")),
+    ({"name": "gliders (6.6)"}, ("6.6", "text")),
+    ({"name": "gliders 7.2"}, ("", "")),
+    ({"name": "gliders", "files": [{"name": "Genshin_6.6_fix.zip"}]}, ("6.6", "text")),
+    ({"_aFiles": [{"_sFile": "for_7.0.zip"}]}, ("7.0", "text")),
+    ({"_sDescription": "Updated for 4.x"}, ("4.0", "text")),
+    ({"_sText": "<p>Genshin 6.6 update</p>"}, ("6.6", "text")),
+    ({"name": "for 0.9 / patch 10.1 / GI 6.66 / for 7.0.1"}, ("", "")),
+    ({"updated": "bad"}, ("", "")),
+    ({"updated": 10**30}, ("", "")),
+    ({"updated": stamp("2020-09-27")}, ("", "")),
+    ({"_tsDateModified": stamp("2026-11-05"), "_tsDateUpdated": stamp("2026-08-13")}, ("7.0", "date")),
+]:
+    check(f"mod target {record!r}", mods.mod_target_version(record) == expected)
+
+previous = ""
+for version, day in mods.GENSHIN_RELEASES.items():
+    ts = stamp(day)
+    check(f"release boundary {version} ({day})", mods.mod_target_version({"updated": ts}) == (version, "date")
+          and mods.mod_target_version({"updated": ts - 1}) == ((previous, "date") if previous else ("", "")))
+    previous = version
+check("release table: delay, shortened patches, Luna and 7.x", len(mods.GENSHIN_RELEASES) == 54
+      and mods.GENSHIN_RELEASES["2.7"] == "2022-05-31"
+      and mods.GENSHIN_RELEASES["3.1"] == "2022-09-28"
+      and mods.GENSHIN_RELEASES["6.6"] == "2026-05-20"
+      and mods.GENSHIN_RELEASES["7.0"] == "2026-08-12"
+      and mods.GENSHIN_RELEASES["7.2"] == "2026-11-04")
+check("newer target: numeric comparison, older and unknown don't warn",
+      mods.target_is_newer("7.2", "7.0.0") and not mods.target_is_newer("6.6", "7.0.0")
+      and not mods.target_is_newer("7.0", "7.0.0") and not mods.target_is_newer("7.2", ""))
+
 # ---------- d3dx.ini
 STOCK = ("; header\r\n[Loader]\r\n; Target process to load into:\r\ntarget = Other.exe\r\n\r\n"
          "loader = XXMI Launcher.exe\r\n;launch = old\r\nlaunch = C:\\Games\\GenshinImpact.exe\r\n"
@@ -148,6 +192,36 @@ dst = mods.remove_mod(d, "M")
 check("remove: moved to the trash, metadata dropped", os.path.isfile(os.path.join(dst, "a.ini"))
       and mods.list_mods(d) == [] and "M" not in mods.load_meta(d)["mods"])
 
+# Fresh details are checked before downloads, including updates. Metadata survives install.
+d = new_dir()
+newer = mods.parse_details({"_idRow": 5, "_sName": "Outfit for 7.2", "_sVersion": "v1",
+    "_tsDateUpdated": stamp("2026-11-05"), "_aFiles": [{"_idRow": 9, "_sFile": "outfit.zip",
+    "_sDownloadUrl": "https://gamebanana.com/dl/9", "_sAvResult": "clean"}]})
+with mock.patch.object(mods, "gb_details", return_value=newer) as details, \
+     mock.patch.object(mods, "confirm", return_value=False) as ask, \
+     mock.patch.object(mods, "download") as dl:
+    check("newer mod: declining stops before download", dies(mods.gb_install, d, 5, 9, True, game_version="7.0.0")
+          and ask.call_count == 1 and not dl.called and mods.list_mods(d) == [])
+    check("newer mod: confirmation uses fresh details + versions", details.call_args == mock.call(5, fresh=True)
+          and "7.2" in ask.call_args.args[0] and "7.0" in ask.call_args.args[0])
+
+with mock.patch.object(mods, "gb_details", return_value=newer), \
+     mock.patch.object(mods, "confirm", return_value=True) as ask, \
+     mock.patch.object(mods, "download", side_effect=lambda url, dest: shutil.copyfile(v1, dest)):
+    folder = mods.gb_install(d, 5, 9, True, game_version="7.0.0")
+    installed = mods.list_mods(d)[0]["meta"]
+    check("newer mod: one approval installs and persists target", ask.call_count == 1
+          and installed["target_version"] == "7.2" and installed["target_source"] == "text")
+    ask.reset_mock()
+    ask.return_value = False
+    check("update: declining newer target preserves installed copy",
+          dies(mods.gb_update, d, folder, True, "7.0.0")
+          and ask.call_count == 1 and mods.list_mods(d)[0]["meta"] == installed)
+    for game in ("", "7.2.0", "8.0.0"):
+        ask.reset_mock()
+        mods.gb_install(new_dir(), 5, 9, True, game_version=game)
+        check(f"no target warning for game {game!r}", not ask.called)
+
 # ---------- GameBanana parsing (fixtures captured from the live API, trimmed)
 FIX = os.path.join(HERE, "fixtures", "gamebanana")
 idx = mods.parse_listing(json.load(open(os.path.join(FIX, "index.json"))))
@@ -155,6 +229,10 @@ r0 = idx["records"][0]
 check("gb list: records parsed", len(idx["records"]) == 2 and r0["id"] > 0 and r0["name"]
       and r0["author"] and r0["likes"] > 0 and r0["updated"] > 0 and idx["total"] > 1000
       and r0["url"].startswith("https://gamebanana.com/mods/"))
+compat = {"_idRow": 1, "_sName": "Adventure Map+", "_sVersion": "7.2 (7.0 data)",
+          "_tsDateUpdated": stamp("2026-11-05")}
+for parsed in (mods.parse_listing({"_aRecords": [compat]})["records"][0], mods.parse_details(compat)):
+    check("parsed records retain explicit compatibility", mods.mod_target_version(parsed) == ("7.0", "text"))
 det = mods.parse_details(json.load(open(os.path.join(FIX, "profile.json"))))
 f0 = det["files"][0]
 check("gb details: fields", det["id"] == 529138 and det["version"] == "7.0.1" and det["updated"] > 0
@@ -290,6 +368,7 @@ class Var:
 
 tab = ModsTab.__new__(ModsTab)
 tab.app = mock.Mock()
+tab.app.tabs = {"play": mock.Mock(version=Var("7.0.0"))}
 tab.search, tab.sort, tab.show_mature = Var(""), Var("Newest"), Var(False)
 tab.page_text, tab.info = Var(), Var()
 tab.page, tab.pages, tab.total, tab.query = 1, 3, 60, ""
@@ -373,6 +452,26 @@ with mock.patch.dict(ModsTab._fill_images.__globals__, {"ImageTk": mock.Mock()})
     tab._fill_images()
     check("gb UI: retired thumbnails never touch Tk",
           not ModsTab._fill_images.__globals__["ImageTk"].PhotoImage.called)
+
+# The game version comes from Play, including changes after browsing.
+check("gb UI: target and estimate flags", tab.target_text({"target_version": "7.2", "target_source": "text"}) == "7.2 ⚠"
+      and tab.target_text({"target_version": "6.6", "target_source": "date"}) == "≈6.6")
+tab.app.tabs["play"].version.set("")
+check("gb UI: unknown game has no warning", tab.target_text({"target_version": "7.2"}) == "7.2")
+tab.app.tabs["play"].version.set("7.0.0")
+tab.results = [{"id": 1, "target_version": "7.2", "target_source": "text"}]
+tab.rows = {"outfit": {"meta": tab.results[0]}}
+tab.tree = mock.MagicMock()
+tab._local = None
+tab.tick()
+check("gb UI: Play 7.0 flags browser and installed rows",
+      tab.rtree.set.call_args == mock.call("1", "for", "7.2 ⚠")
+      and tab.tree.set.call_args == mock.call("outfit", "for", "7.2 ⚠"))
+tab.app.tabs["play"].version.set("7.3.0")
+tab.tick()
+check("gb UI: changing Play updates flags without another search",
+      tab.rtree.set.call_args == mock.call("1", "for", "7.2")
+      and tab.tree.set.call_args == mock.call("outfit", "for", "7.2"))
 
 app = App.__new__(App)
 app.c, app.log, app.pbar, app.cancel_btn = (mock.Mock() for _ in range(4))

@@ -42,6 +42,7 @@ class ModsTab:
         self.data_dir = self.c.st.data_dir
         self._local = None           # worker result: (status, listing)
         self._loading = False
+        self.rows = {}
         self.updates = {}            # base name -> GameBanana details of a newer upload
         self.results = []            # current GameBanana page
         self.detail = None           # details of the selected result
@@ -77,8 +78,8 @@ class ModsTab:
         inst = ttk.LabelFrame(f, text="Installed mods", padding=8)
         inst.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         inst.columnconfigure(0, weight=1)
-        tf, self.tree = scrolled_tree(inst, ("name", "state", "size", "source", "update"),
-                                      (240, 80, 80, 200, 140), height=6)
+        tf, self.tree = scrolled_tree(inst, ("name", "state", "size", "for", "source", "update"),
+                                      (220, 60, 75, 75, 180, 140), height=6)
         tf.grid(row=0, column=0, sticky="nsew")
         bb = ttk.Frame(inst)
         bb.grid(row=0, column=1, sticky="n", padx=(6, 0))
@@ -110,15 +111,16 @@ class ModsTab:
         self.show_mature = tk.BooleanVar(value=False)
         ttk.Checkbutton(sr, text="Show mature mods", variable=self.show_mature,
                         command=self.show_results).grid(row=0, column=3, padx=(6, 0))
-        rf, self.rtree = scrolled_tree(gb, ("name", "author", "likes", "updated"),
-                                       (300, 140, 65, 100), height=5, selectmode="browse",
+        rf, self.rtree = scrolled_tree(gb, ("name", "author", "for", "likes", "updated"),
+                                       (270, 130, 75, 65, 100), height=5, selectmode="browse",
                                        stretch="name")
         if Image is not None:
             self.app.style.configure("Mods.Treeview", rowheight=60)
             self.rtree.configure(show="tree headings", style="Mods.Treeview")
             self.rtree.column("#0", width=112, minwidth=112, stretch=False)
             self.rtree.heading("#0", text="Preview", anchor="center")
-        for col, anchor in (("likes", "e"), ("updated", "center")):
+        self.tree.column("for", width=75, minwidth=65, stretch=False, anchor="center")
+        for col, anchor in (("for", "center"), ("likes", "e"), ("updated", "center")):
             self.rtree.column(col, anchor=anchor, stretch=False)
             self.rtree.heading(col, anchor=anchor)
         rf.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -154,6 +156,31 @@ class ModsTab:
             row=0, column=3, padx=(6, 0))
         self.first_browse = True
 
+    def game_version(self):
+        play = self.app.tabs.get("play")
+        value = play.version.get() if play is not None else ""
+        return value if isinstance(value, str) else ""
+
+    def target_text(self, record):
+        v, source = ((record["target_version"], record.get("target_source", ""))
+                     if "target_version" in record else mods.mod_target_version(record))
+        return (("≈" if source == "date" else "") + v
+                + (" ⚠" if mods.target_is_newer(v, self.game_version()) else "")) if v else ""
+
+    def detail_text(self):
+        d = self.detail
+        v = d.get("target_version", "")
+        target = ""
+        if v:
+            target = f"\nMade for {v}"
+            if mods.target_is_newer(v, self.game_version()):
+                game = '.'.join(self.game_version().split('.')[:2])
+                target += f"; you run {game} — may not work."
+            if d.get("target_source") == "date":
+                target += " (estimated from update date)"
+        return (f"{d['name']} by {d['author']}   version {d['version'] or '?'}   "
+                f"updated {day(d['updated'])}\nLicense: {d['license'] or 'not stated'}" + target)
+
     # ---- local state (worker thread -> tick)
     def refresh(self):
         self.enabled.set(bool((self.c.st["mods"] or {}).get("enabled")))
@@ -170,6 +197,17 @@ class ModsTab:
         threading.Thread(target=work, daemon=True, name="mods-list").start()
 
     def tick(self):
+        game = self.game_version()
+        if game != getattr(self, "_last_game_version", None):
+            self._last_game_version = game
+            for r in self.results:
+                if self.rtree.exists(str(r["id"])):
+                    self.rtree.set(str(r["id"]), "for", self.target_text(r))
+            for iid, r in self.rows.items():
+                if self.tree.exists(iid):
+                    self.tree.set(iid, "for", self.target_text(r["meta"]))
+            if self.detail:
+                self.info.set(self.detail_text())
         self._fill_images()
         res, self._local = self._local, None
         if res is None:
@@ -188,7 +226,7 @@ class ModsTab:
                    if meta.get("gamebanana") else "")
             self.rows[m["folder"]] = m
             self.tree.insert("", "end", iid=m["folder"], values=(
-                m["name"], "on" if m["enabled"] else "off", human(m["size"]), src,
+                m["name"], "on" if m["enabled"] else "off", human(m["size"]), self.target_text(meta), src,
                 "update available" if m["name"] in self.updates else ""))
         if self.first_browse and self.app.nb.select() == str(self.frame):
             self.first_browse = False
@@ -267,7 +305,7 @@ class ModsTab:
             if j.ok:
                 self.updates.pop(base, None)
             self.refresh()
-        self.app.start_job("mods: update", mods.gb_update, self.data_dir, sel, True, on_done=done)
+        self.app.start_job("mods: update", mods.gb_update, self.data_dir, sel, True, self.game_version(), on_done=done)
 
     # ---- GameBanana
     def confirm_scan(self, f):
@@ -297,7 +335,7 @@ class ModsTab:
         self.results = []
         self._stop_images()
         self._clear_results()
-        self.rtree.insert("", "end", iid="loading", values=("Loading…", "", "", ""))
+        self.rtree.insert("", "end", iid="loading", values=("Loading…", "", "", "", ""))
         self.page_text.set(f"Loading page {page}…")
         self._page_buttons()
         sort = next((k for k, label, _ in mods.GB_SORTS if label == self.sort.get()), "newest")
@@ -309,7 +347,7 @@ class ModsTab:
             if not j.ok:
                 self._clear_results()
                 error = "Cancelled" if j.error == "cancelled" else f"Could not load mods: {j.error or 'unknown error'}"
-                self.rtree.insert("", "end", iid="error", values=(error, "", "", ""))
+                self.rtree.insert("", "end", iid="error", values=(error, "", "", "", ""))
                 self.page_text.set(error)
                 self._page_buttons()
                 return
@@ -363,10 +401,10 @@ class ModsTab:
         self._clear_results()
         for r in shown:
             self.rtree.insert("", "end", iid=str(r["id"]),
-                              values=(r["name"], r["author"], r["likes"], day(r["updated"])))
+                              values=(r["name"], r["author"], self.target_text(r), r["likes"], day(r["updated"])))
         if not shown:
             self.rtree.insert("", "end", iid="empty", values=(
-                "No visible mods on this page." if hidden else "No mods found.", "", "", ""))
+                "No visible mods on this page." if hidden else "No mods found.", "", "", "", ""))
         self._page_buttons()
         self._load_images(shown)
 
@@ -432,8 +470,13 @@ class ModsTab:
                 self.info.set(f"Could not load details: {j.error or 'unknown error'}")
                 return
             d = self.detail = j.result
-            self.info.set(f"{d['name']} by {d['author']}   version {d['version'] or '?'}   "
-                          f"updated {day(d['updated'])}\nLicense: {d['license'] or 'not stated'}")
+            self.info.set(self.detail_text())
+            # Details may include compatibility in file names or description absent from Index.
+            for r in self.results:
+                if str(r["id"]) == mid:
+                    for key in ("target_version", "target_source"):
+                        r[key] = d[key]
+            self.rtree.set(mid, "for", self.target_text(d))
             for i in self.ftree.get_children():
                 self.ftree.delete(i)
             for f in d["files"]:
@@ -452,7 +495,7 @@ class ModsTab:
         if f is None or not self.confirm_scan(f):
             return
         self.local_job("mods: install", mods.gb_install, self.data_dir, self.detail["id"], f["id"],
-                       True)
+                       True, None, self.game_version())
 
     def open_page(self):
         if self.detail and self.detail.get("url"):
