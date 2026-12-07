@@ -683,8 +683,12 @@ def _target_fields(record):
     return {"target_version": version, "target_source": source}
 
 
-def target_is_newer(target, game_version):
-    """Unknown game versions never warn; compare major/minor numerically."""
+def target_is_newer(target, game_version, source="text"):
+    """Unknown game versions never warn; compare major/minor numerically. Only a version the
+    mod states itself warns: a date estimate is shown but never warns (new outfits for old
+    characters usually work on older game versions)."""
+    if source != "text":
+        return False
     def pair(value):
         m = re.fullmatch(r"([1-9])\.(\d+)(?:\.\d+)?", str(value or ''))
         return (int(m[1]), int(m[2])) if m else None
@@ -777,10 +781,9 @@ def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None, gam
         die("GameBanana: that file is not available any more")
     if not f["clean"] and not allow_unclean:
         die(f"{f['name']}: GameBanana's scan result is '{f['av']}' — not installing without confirmation")
-    if target_is_newer(d.get("target_version"), game_version):
-        estimate = " (estimated from update date)" if d.get("target_source") == "date" else ""
+    if target_is_newer(d.get("target_version"), game_version, d.get("target_source")):
         game = '.'.join(game_version.split('.')[:2])
-        if not confirm(f"Made for {d['target_version']}{estimate}, your game is {game}; install anyway?", False):
+        if not confirm(f"Made for {d['target_version']}, your game is {game}; install anyway?", False):
             die("Mod installation cancelled")
     if f["size"] > 2 << 30:
         die(f"{f['name']} is {f['size'] >> 20} MiB — too large for a mod")

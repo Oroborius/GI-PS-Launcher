@@ -165,7 +165,7 @@ class ModsTab:
         v, source = ((record["target_version"], record.get("target_source", ""))
                      if "target_version" in record else mods.mod_target_version(record))
         return (("≈" if source == "date" else "") + v
-                + (" ⚠" if mods.target_is_newer(v, self.game_version()) else "")) if v else ""
+                + (" ⚠" if mods.target_is_newer(v, self.game_version(), source) else "")) if v else ""
 
     def detail_text(self):
         d = self.detail
@@ -173,7 +173,7 @@ class ModsTab:
         target = ""
         if v:
             target = f"\nMade for {v}"
-            if mods.target_is_newer(v, self.game_version()):
+            if mods.target_is_newer(v, self.game_version(), d.get("target_source")):
                 game = '.'.join(self.game_version().split('.')[:2])
                 target += f"; you run {game} — may not work."
             if d.get("target_source") == "date":

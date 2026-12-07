@@ -90,6 +90,8 @@ check("release table: delay, shortened patches, Luna and 7.x", len(mods.GENSHIN_
 check("newer target: numeric comparison, older and unknown don't warn",
       mods.target_is_newer("7.2", "7.0.0") and not mods.target_is_newer("6.6", "7.0.0")
       and not mods.target_is_newer("7.0", "7.0.0") and not mods.target_is_newer("7.2", ""))
+check("date estimates never warn", not mods.target_is_newer("7.2", "7.0.0", "date")
+      and mods.target_is_newer("7.2", "7.0.0", "text"))
 
 # ---------- d3dx.ini
 STOCK = ("; header\r\n[Loader]\r\n; Target process to load into:\r\ntarget = Other.exe\r\n\r\n"
