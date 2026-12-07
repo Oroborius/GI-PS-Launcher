@@ -312,15 +312,22 @@ class App:
             pass
 
     # ---- jobs
-    def start_job(self, name, fn, *args, on_done=None, locks=(), **kw):
+    def start_job(self, name, fn, *args, on_done=None, locks=(), replace_key=None, **kw):
         """Run fn in a worker; on_done(job) runs on the Tk thread when it finishes. locks:
-        resource keys (one job per patch source / server); busy -> message, returns None."""
+        resource keys (one job per patch source / server); busy -> message, returns None.
+        replace_key retires earlier jobs with that key, including queued UI events."""
         from ..common import LauncherError
         try:
             j = self.c.run_job(name, fn, *args, locks=locks, **kw)
         except LauncherError as e:
             self.error("Busy", str(e))
             return None
+        if replace_key is not None:
+            for old, _ in self.jobs:
+                if getattr(old, "replace_key", None) == replace_key:
+                    old.superseded = True
+                    old.cancel()
+        j.replace_key = replace_key
         self.jobs.append((j, on_done))
         self.status.set(f"{name} ...")
         self.log.append(f"--- {name}")
@@ -369,6 +376,14 @@ class App:
             lines = []
             for ev in j.poll():
                 kind = ev[0]
+                if getattr(j, "superseded", False):
+                    # Drain retired jobs without letting their status, dialogs or
+                    # callbacks overwrite the request that replaced them.
+                    if kind == "done":
+                        finished = True
+                    elif kind == "confirm":
+                        Job.answer(ev[1], False)
+                    continue
                 if kind == "log":
                     lines.append(ev[1])
                 elif kind == "progress":
@@ -415,6 +430,8 @@ class App:
             if lines:
                 self.log.append(lines)
             if finished:
+                if getattr(j, "superseded", False):
+                    continue
                 if not j.ok and j.error and "\n" in j.error and j.error != "cancelled":
                     # e.g. a failed build step: its last output lines
                     self.error(j.name, "\n".join(j.error.splitlines()[-40:]))
@@ -433,7 +450,7 @@ class App:
             else:
                 keep.append((j, on_done))
         self.jobs = keep
-        if not any(j.running for j, _ in self.jobs):
+        if not any(j.running and not getattr(j, "superseded", False) for j, _ in self.jobs):
             self.cancel_btn.configure(state="disabled")
 
     def _tick(self):

@@ -4,6 +4,8 @@ remove, install from a file) and find/install mods from GameBanana.
 All network and disk work runs as app jobs (or, for the cheap local listing, a short worker
 thread picked up in tick()) — never on the Tk thread. API text is shown as plain data."""
 import os
+import io
+import queue
 import threading
 import time
 import tkinter as tk
@@ -13,6 +15,11 @@ from tkinter import filedialog, ttk
 from .. import mods
 from ..common import human
 from .widgets import ScrollFrame, WrapLabel, scrolled_tree
+
+try:
+    from PIL import Image, ImageTk
+except ImportError:                 # browsing and installs work without Pillow
+    Image = ImageTk = None
 
 SORT_LABELS = [label for _, label, _ in mods.GB_SORTS]
 
@@ -40,6 +47,13 @@ class ModsTab:
         self.detail = None           # details of the selected result
         self.page, self.pages, self.total = 1, 1, 0
         self.query = ""
+        self._list_gen = self._detail_gen = self._image_gen = 0
+        self._list_loading = False
+        self._selected_id = None
+        self._detail_job = None
+        self._image_stop = threading.Event()
+        self._image_results = queue.Queue()
+        self._thumbs, self._previews = {}, {}
 
         # ---- loader
         top = ttk.LabelFrame(f, text="Mod loader", padding=8)
@@ -79,6 +93,8 @@ class ModsTab:
         gb = ttk.LabelFrame(f, text="Find mods on GameBanana", padding=8)
         gb.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         gb.columnconfigure(0, weight=1)
+        # A selected preview can change the natural height after the tab is mapped.
+        gb.bind("<Configure>", lambda ev: self.frame.fit())
         sr = ttk.Frame(gb)
         sr.grid(row=0, column=0, sticky="ew")
         sr.columnconfigure(0, weight=1)
@@ -88,24 +104,40 @@ class ModsTab:
         e.bind("<Return>", lambda ev: self.do_search())
         ttk.Button(sr, text="Search", command=self.do_search).grid(row=0, column=1, padx=(6, 0))
         self.sort = tk.StringVar(value=SORT_LABELS[0])
-        cb = ttk.Combobox(sr, textvariable=self.sort, state="readonly", width=16, values=SORT_LABELS)
+        cb = self.sort_box = ttk.Combobox(sr, textvariable=self.sort, state="readonly", width=17, values=SORT_LABELS)
         cb.grid(row=0, column=2, padx=(6, 0))
         cb.bind("<<ComboboxSelected>>", lambda ev: self.do_search())
         self.show_mature = tk.BooleanVar(value=False)
         ttk.Checkbutton(sr, text="Show mature mods", variable=self.show_mature,
                         command=self.show_results).grid(row=0, column=3, padx=(6, 0))
         rf, self.rtree = scrolled_tree(gb, ("name", "author", "likes", "updated"),
-                                       (300, 140, 60, 90), height=8, selectmode="browse")
+                                       (300, 140, 65, 100), height=5, selectmode="browse",
+                                       stretch="name")
+        if Image is not None:
+            self.app.style.configure("Mods.Treeview", rowheight=60)
+            self.rtree.configure(show="tree headings", style="Mods.Treeview")
+            self.rtree.column("#0", width=112, minwidth=112, stretch=False)
+            self.rtree.heading("#0", text="Preview", anchor="center")
+        for col, anchor in (("likes", "e"), ("updated", "center")):
+            self.rtree.column(col, anchor=anchor, stretch=False)
+            self.rtree.heading(col, anchor=anchor)
         rf.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         self.rtree.bind("<<TreeviewSelect>>", lambda ev: self.select_result())
         pg = ttk.Frame(gb)
         pg.grid(row=2, column=0, sticky="w", pady=(4, 0))
-        ttk.Button(pg, text="< Previous", command=lambda: self.go_page(-1)).grid(row=0, column=0)
+        self.prev_btn = ttk.Button(pg, text="< Previous", command=lambda: self.go_page(-1), state="disabled")
+        self.prev_btn.grid(row=0, column=0)
         self.page_text = tk.StringVar(value="")
         ttk.Label(pg, textvariable=self.page_text).grid(row=0, column=1, padx=8)
-        ttk.Button(pg, text="Next >", command=lambda: self.go_page(1)).grid(row=0, column=2)
+        self.next_btn = ttk.Button(pg, text="Next >", command=lambda: self.go_page(1), state="disabled")
+        self.next_btn.grid(row=0, column=2)
+        details = ttk.Frame(gb)
+        details.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        details.columnconfigure(0, weight=1)
         self.info = tk.StringVar(value="Pick a mod to see its files.")
-        WrapLabel(gb, textvariable=self.info).grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        WrapLabel(details, textvariable=self.info).grid(row=0, column=0, sticky="ew")
+        self.preview_label = ttk.Label(details)
+        self.preview_label.grid(row=0, column=1, sticky="e", padx=(12, 0))
         ff, self.ftree = scrolled_tree(gb, ("file", "size", "scan"), (320, 80, 160), height=3,
                                        selectmode="browse")
         ff.grid(row=4, column=0, sticky="ew", pady=(4, 0))
@@ -138,6 +170,7 @@ class ModsTab:
         threading.Thread(target=work, daemon=True, name="mods-list").start()
 
     def tick(self):
+        self._fill_images()
         res, self._local = self._local, None
         if res is None:
             return
@@ -245,47 +278,158 @@ class ModsTab:
                             f"'{f['av']}', not 'clean'.\n\nInstall it anyway?")
 
     def do_search(self):
+        self.first_browse = False
         self.query = self.search.get().strip()
-        self.page = 1
-        self.load_page()
+        # Search's API order is relevance; don't offer an ineffective index sort.
+        self.sort_box.configure(state="disabled" if self.query else "readonly")
+        self.load_page(1)
 
     def go_page(self, d):
-        if 1 <= self.page + d <= self.pages:
-            self.page += d
-            self.load_page()
+        if not self._list_loading and 1 <= self.page + d <= self.pages:
+            self.load_page(self.page + d)
 
-    def load_page(self):
+    def load_page(self, page=None):
+        page = self.page if page is None else page
+        self._list_gen += 1
+        gen = self._list_gen
+        self._list_loading = True
+        self._clear_details()
+        self.results = []
+        self._stop_images()
+        self._clear_results()
+        self.rtree.insert("", "end", iid="loading", values=("Loading…", "", "", ""))
+        self.page_text.set(f"Loading page {page}…")
+        self._page_buttons()
         sort = next((k for k, label, _ in mods.GB_SORTS if label == self.sort.get()), "newest")
 
         def done(j):
+            if gen != self._list_gen:
+                return
+            self._list_loading = False
             if not j.ok:
+                self._clear_results()
+                error = "Cancelled" if j.error == "cancelled" else f"Could not load mods: {j.error or 'unknown error'}"
+                self.rtree.insert("", "end", iid="error", values=(error, "", "", ""))
+                self.page_text.set(error)
+                self._page_buttons()
                 return
             self.results = j.result["records"]
+            self.page = j.result["page"]
             self.pages = j.result["pages"]
             self.total = j.result["total"]
             self.show_results()
-        self.app.start_job("mods: GameBanana", mods.gb_list, self.page, sort, self.query,
-                           on_done=done)
+        self.app.start_job("mods: GameBanana", mods.gb_list, page, sort, self.query,
+                           on_done=done, replace_key="mods-list")
+
+    def _page_buttons(self):
+        for button, allowed in ((self.prev_btn, self.page > 1),
+                                (self.next_btn, self.page < self.pages)):
+            button.configure(state="normal" if allowed and self.results and not self._list_loading else "disabled")
+
+    def _clear_results(self):
+        for i in self.rtree.get_children():
+            self.rtree.delete(i)
+
+    def _clear_details(self):
+        if self._detail_job is not None:
+            self._detail_job.superseded = True
+            self._detail_job.cancel()
+            self._detail_job = None
+        self._detail_gen += 1
+        self._selected_id = None
+        self.detail = None
+        self.info.set("Pick a mod to see its files.")
+        self.preview_label.configure(image="", text="")
+        for i in self.ftree.get_children():
+            self.ftree.delete(i)
+
+    def _stop_images(self):
+        self._image_stop.set()
+        self._image_gen += 1
+        self._thumbs, self._previews = {}, {}
 
     def show_results(self):
         """Fill the results list; mods GameBanana flags as mature stay hidden unless asked for."""
+        if self._list_loading:
+            return
+        self._clear_details()
+        self._stop_images()
         shown = [r for r in self.results if self.show_mature.get() or not r.get("mature")]
         hidden = len(self.results) - len(shown)
-        self.page_text.set(f"page {self.page} of {self.pages} ({self.total} mods"
+        self.page_text.set(f"Page {self.page} of {self.pages} ({self.total} mods"
                            + (f", {hidden} mature hidden on this page)" if hidden else ")"))
-        for i in self.rtree.get_children():
-            self.rtree.delete(i)
+        if self.query:
+            self.page_text.set(self.page_text.get() + " · relevance order")
+        self._clear_results()
         for r in shown:
             self.rtree.insert("", "end", iid=str(r["id"]),
                               values=(r["name"], r["author"], r["likes"], day(r["updated"])))
+        if not shown:
+            self.rtree.insert("", "end", iid="empty", values=(
+                "No visible mods on this page." if hidden else "No mods found.", "", "", ""))
+        self._page_buttons()
+        self._load_images(shown)
+
+    def _load_images(self, rows):
+        if Image is None:
+            return
+        stop = self._image_stop = threading.Event()
+        gen, results = self._image_gen, self._image_results
+
+        def work():
+            # One worker per visible page. Retired workers stop after their bounded
+            # download; only plain PIL images cross the queue, never Tk objects.
+            for r in rows:
+                if stop.is_set():
+                    return
+                url = r.get("preview") or r.get("thumbnail")
+                if not url:
+                    continue
+                try:
+                    raw = mods.gb_image(url)
+                    if stop.is_set():
+                        return
+                    with Image.open(io.BytesIO(raw)) as image:
+                        if image.width * image.height > 4_000_000:
+                            continue
+                        image = image.convert("RGB")
+                        preview = image.copy()
+                        preview.thumbnail((176, 96))
+                        image.thumbnail((88, 54))
+                    results.put((gen, str(r["id"]), image, preview))
+                except Exception:             # a missing/bad image must not block browsing
+                    continue
+        threading.Thread(target=work, daemon=True, name="mods-thumbnails").start()
+
+    def _fill_images(self):
+        while True:
+            try:
+                gen, mid, thumb, preview = self._image_results.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._image_gen or not self.rtree.exists(mid):
+                continue
+            self._thumbs[mid] = ImageTk.PhotoImage(thumb, master=self.app.root)
+            self._previews[mid] = ImageTk.PhotoImage(preview, master=self.app.root)
+            self.rtree.item(mid, image=self._thumbs[mid])
+            if mid == self._selected_id:
+                self.preview_label.configure(image=self._previews[mid], text="")
 
     def select_result(self):
         sel = self.rtree.selection()
-        if not sel:
+        if not sel or not any(str(r["id"]) == sel[0] for r in self.results):
             return
+        self._clear_details()
+        self._selected_id = mid = sel[0]
+        gen = self._detail_gen
+        self.info.set("Loading mod details…")
+        self.preview_label.configure(image=self._previews.get(mid, ""))
 
         def done(j):
+            if gen != self._detail_gen or self._selected_id != mid:
+                return
             if not j.ok:
+                self.info.set(f"Could not load details: {j.error or 'unknown error'}")
                 return
             d = self.detail = j.result
             self.info.set(f"{d['name']} by {d['author']}   version {d['version'] or '?'}   "
@@ -296,7 +440,8 @@ class ModsTab:
                 self.ftree.insert("", "end", iid=str(f["id"]), values=(
                     f["name"], human(f["size"]), ("scan: " + f["av"]) if f["clean"] else
                     f"scan: {f['av']}  (NOT clean)"))
-        self.app.start_job("mods: GameBanana details", mods.gb_details, int(sel[0]), on_done=done)
+        self._detail_job = self.app.start_job("mods: GameBanana details", mods.gb_details, int(mid),
+                                              on_done=done, replace_key="mods-details")
 
     def install_selected(self):
         sel = self.ftree.selection()

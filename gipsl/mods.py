@@ -13,11 +13,11 @@ A mod is a folder in gimi/Mods/; a folder whose name starts with DISABLED is ign
 loader, which is how mods are switched off.
 
 No Tk in here: the GUI runs these functions as background jobs."""
-import html, json, math, os, re, shutil, stat, subprocess, threading, time, urllib.error
-import urllib.parse, zipfile
+import collections, html, json, math, os, re, shutil, stat, subprocess, threading, time, urllib.error
+import urllib.parse, urllib.request, zipfile
 
 from .common import (archive_problems, check_cancel, die, download, extract_archive, http_open,
-                     log, md5_file, popen_hidden, rmtree)
+                     http_request, log, md5_file, popen_hidden, rmtree)
 
 XXMI_URL = ("https://github.com/SpectrumQT/XXMI-Libs-Package/releases/download/v1.4.4/"
             "XXMI-PACKAGE-v1.4.4.zip")
@@ -473,7 +473,11 @@ GB_SORTS = (("newest", "Newest", "Generic_Newest"), ("liked", "Most liked", "Gen
             ("updated", "Recently updated", "Generic_LatestModified"))
 GB_TTL = 600                      # seconds a list/search response is reused
 GB_GAP = 1.0                      # minimum seconds between requests that hit the network
+GB_TIMEOUT = 12                   # socket timeout; bounded reads also have a deadline
 _gb_cache, _gb_lock, _gb_last = {}, threading.Lock(), [0.0]
+_gb_images = collections.OrderedDict()
+GB_IMAGE_LIMIT = 1 << 20
+GB_IMAGE_CACHE_LIMIT = 12 << 20
 
 
 def _clean(v, limit=200):
@@ -495,21 +499,27 @@ def _gb_url_ok(u):
 
 
 def _gb_get(url, ttl=GB_TTL):
-    now = time.time()
-    with _gb_lock:
-        hit = _gb_cache.get(url)
-        if hit and ttl and now - hit[0] < ttl:
-            return hit[1]
-        wait = _gb_last[0] + GB_GAP - now
-        if wait > 0:
-            time.sleep(wait)
-        _gb_last[0] = time.time()
+    # Recheck after each wait: cached requests never wait behind the throttle, and
+    # cancelled/superseded jobs leave the queue without reserving a network slot.
+    while True:
+        check_cancel()
+        with _gb_lock:
+            now = time.monotonic()
+            hit = _gb_cache.get(url)
+            if hit and ttl and now - hit[0] < ttl:
+                return hit[1]
+            wait = _gb_last[0] + GB_GAP - now
+            if wait <= 0:
+                _gb_last[0] = now
+                break
+        time.sleep(min(wait, 0.1))
     try:
-        with http_open(url, timeout=30) as r:
-            raw = r.read((8 << 20) + 1)
-        if len(raw) > 8 << 20:
-            die("GameBanana sent an unexpectedly large response")
+        with http_open(url, timeout=GB_TIMEOUT) as r:
+            raw = _gb_read(r, 8 << 20, 20)
+        check_cancel()
         data = json.loads(raw.decode("utf-8", "replace"))
+    except TimeoutError:
+        die(f"GameBanana: request timed out (socket timeout {GB_TIMEOUT}s); try again")
     except urllib.error.HTTPError as e:
         die(f"GameBanana: HTTP {e.code}")
     except (urllib.error.URLError, OSError, ValueError) as e:
@@ -517,13 +527,83 @@ def _gb_get(url, ttl=GB_TTL):
     if not isinstance(data, dict):
         die("GameBanana: unexpected response")
     with _gb_lock:
-        _gb_cache[url] = (time.time(), data)
+        _gb_cache[url] = (time.monotonic(), data)
     return data
 
 
+def _gb_read(response, limit, seconds):
+    """Bound memory and elapsed read time, including servers that drip-feed bytes."""
+    end, raw = time.monotonic() + seconds, bytearray()
+    read = getattr(response, "read1", response.read)
+    while True:
+        check_cancel()
+        if time.monotonic() >= end:
+            raise TimeoutError("GameBanana response deadline exceeded")
+        chunk = read(min(65536, limit + 1 - len(raw)))
+        if not chunk:
+            return bytes(raw)
+        raw.extend(chunk)
+        if len(raw) > limit:
+            raise ValueError("GameBanana response exceeds the size limit")
+
+
+def gb_image_url_ok(url):
+    """Preview images use only these two HTTPS hosts, including across redirects."""
+    try:
+        p = urllib.parse.urlsplit(url or "")
+        return (p.scheme == "https" and p.hostname in ("gamebanana.com", "images.gamebanana.com")
+                and p.port in (None, 443) and not p.username and not p.password)
+    except (ValueError, TypeError):
+        return False
+
+
+def _preview_urls(record):
+    media = record.get("_aPreviewMedia") or {}
+    images = media.get("_aImages") if isinstance(media, dict) else None
+    image = images[0] if isinstance(images, list) and images else {}
+    if not isinstance(image, dict):
+        return {"thumbnail": "", "preview": ""}
+    urls = {}
+    for key, fields in (("thumbnail", ("_sFile100", "_sFile220")),
+                        ("preview", ("_sFile220", "_sFile100"))):
+        base = image.get("_sBaseUrl")
+        file = next((image.get(f) for f in fields if image.get(f)), "")
+        url = base.rstrip("/") + "/" + file if isinstance(base, str) and isinstance(file, str) and file else ""
+        urls[key] = url if gb_image_url_ok(url) else ""
+    return urls
+
+
+class _ImageRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not gb_image_url_ok(newurl):
+            raise ValueError("GameBanana image redirected to an untrusted host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def gb_image(url):
+    """Size-capped preview bytes; bounded in-memory LRU, no files or Tk objects."""
+    if not gb_image_url_ok(url):
+        raise ValueError("Untrusted GameBanana image URL")
+    with _gb_lock:
+        if url in _gb_images:
+            _gb_images.move_to_end(url)
+            return _gb_images[url]
+    opener = urllib.request.build_opener(_ImageRedirect())
+    with opener.open(http_request(url), timeout=6) as response:
+        if not gb_image_url_ok(response.geturl()):
+            raise ValueError("Untrusted GameBanana image URL")
+        raw = _gb_read(response, GB_IMAGE_LIMIT, 10)
+    with _gb_lock:
+        _gb_images[url] = raw
+        _gb_images.move_to_end(url)
+        while len(_gb_images) > 96 or sum(map(len, _gb_images.values())) > GB_IMAGE_CACHE_LIMIT:
+            _gb_images.popitem(last=False)
+    return raw
+
+
 def parse_listing(data):
-    """{records: [{id, name, author, likes, views, updated, added, url, category}], total,
-    perpage} from a Mod/Index or Search response."""
+    """{records: [{id, name, author, likes, views, updated, added, url, category,
+    thumbnail, preview, mature}], total, perpage} from a Mod/Index or Search response."""
     meta = data.get("_aMetadata") or {}
     out = []
     for r in data.get("_aRecords") or []:
@@ -539,6 +619,7 @@ def parse_listing(data):
                     # GameBanana's own adult/mature flag (hidden or warned on the site by default)
                     "mature": bool(r.get("_bHasContentRatings"))
                               or r.get("_sInitialVisibility", "show") not in ("show", None),
+                    **_preview_urls(r),
                     "url": url if _gb_url_ok(url) else f"https://gamebanana.com/mods/{_int(r['_idRow'])}"})
     return {"records": out, "total": _int(meta.get("_nRecordCount")),
             "perpage": _int(meta.get("_nPerpage")) or len(out) or 1}

@@ -1,6 +1,8 @@
 """Mods (gipsl/mods.py): d3dx.ini patching, archive install safety, enable/disable naming,
 GameBanana parsing, mods.json. No network. Run: python3 -I tests/test_mods.py"""
 import contextlib, io, json, os, shutil, sys, tempfile, zipfile
+import queue, threading, urllib.request
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -181,6 +183,219 @@ check("gb list: mature flag from GameBanana's ratings/visibility",
 check("gb list: junk records skipped", mods.parse_listing({"_aRecords": [{"x": 1}, "s", {"_idRow": 0}]})
       ["records"] == [])
 
+# ---------- previews, pagination and request scheduling (no network)
+image_record = {"_idRow": 42, "_aPreviewMedia": {"_aImages": [{
+    "_sBaseUrl": "https://images.gamebanana.com/img/ss/mods/", "_sFile100": "100.jpg",
+    "_sFile220": "220.jpg"}]}}
+image_row = mods.parse_listing({"_aRecords": [image_record]})["records"][0]
+check("gb images: small and larger preview URLs parsed", image_row["thumbnail"] ==
+      "https://images.gamebanana.com/img/ss/mods/100.jpg" and image_row["preview"].endswith("/220.jpg"))
+for bad in ("http://images.gamebanana.com/x", "https://evil.example/x",
+            "https://images.gamebanana.com.evil.example/x", "https://files.gamebanana.com/x",
+            "https://user@gamebanana.com/x", "https://gamebanana.com:8443/x", "https://[bad"):
+    check("gb images: reject " + bad, not mods.gb_image_url_ok(bad))
+check("gb images: allow only the intended HTTPS hosts", mods.gb_image_url_ok("https://gamebanana.com/x")
+      and mods.gb_image_url_ok(image_row["thumbnail"]))
+for malformed in ({}, {"_aImages": []}, {"_aImages": [None]}, "junk",
+                  {"_aImages": [{"_sBaseUrl": "https://evil.example", "_sFile100": "x"}]}):
+    row = mods.parse_listing({"_aRecords": [{"_idRow": 1, "_aPreviewMedia": malformed}]})["records"][0]
+    check("gb images: missing/hostile preview stays empty", row["thumbnail"] == row["preview"] == "")
+with mock.patch.object(mods.urllib.request, "build_opener") as opener:
+    try:
+        mods.gb_image("https://evil.example/x")
+    except ValueError:
+        pass
+    check("gb images: disallowed host never fetched", not opener.called)
+try:
+    mods._ImageRedirect().redirect_request(urllib.request.Request(image_row["thumbnail"]), None,
+                                          302, "Found", {}, "https://evil.example/x")
+except ValueError:
+    check("gb images: off-host redirect blocked before following", True)
+else:
+    check("gb images: off-host redirect blocked before following", False)
+with mock.patch.object(mods.urllib.request, "build_opener") as opener, \
+     mock.patch.object(mods, "_gb_images", mods.collections.OrderedDict()):
+    response = opener.return_value.open.return_value.__enter__.return_value
+    response.geturl.return_value = image_row["thumbnail"]
+    response.read1.side_effect = [b"image bytes", b""]
+    first = mods.gb_image(image_row["thumbnail"])
+    check("gb images: in-memory cache avoids repeat download", first == b"image bytes"
+          and mods.gb_image(image_row["thumbnail"]) == first and opener.call_count == 1)
+    response.read1.side_effect = None
+    response.read1.return_value = b"x" * (mods.GB_IMAGE_LIMIT + 1)
+    try:
+        mods.gb_image(image_row["preview"])
+    except ValueError:
+        check("gb images: oversized download rejected", True)
+    else:
+        check("gb images: oversized download rejected", False)
+
+for query, perpage, total in (("", 20, 41), ("amber", 15, 31)):
+    with mock.patch.object(mods, "_gb_get", return_value={"_aMetadata": {
+            "_nRecordCount": total, "_nPerpage": perpage}, "_aRecords": []}) as get:
+        page = mods.gb_list(2, "liked", query)
+    url = get.call_args.args[0]
+    check("gb paging: index/search page + API page size " + repr(query),
+          page["page"] == 2 and page["pages"] == 3 and "_nPage=2" in url
+          and ("_sSearchString=amber" in url if query else "_sSort=Generic_MostLiked" in url))
+
+from gipsl import common
+cached = {"_aRecords": []}
+clock = [100.0]
+waits = []
+def sleep_outside_lock(seconds):
+    acquired = mods._gb_lock.acquire(blocking=False)
+    waits.append(acquired)
+    if acquired:
+        mods._gb_lock.release()
+    clock[0] += seconds
+    # A cache hit must complete immediately while another request is throttled.
+    check("gb throttle: cached request not blocked", mods._gb_get("cached") is cached)
+with mock.patch.object(mods, "_gb_cache", {"cached": (100.0, cached)}), \
+     mock.patch.object(mods, "_gb_last", [99.5]), \
+     mock.patch.object(mods.time, "monotonic", side_effect=lambda: clock[0]), \
+     mock.patch.object(mods.time, "sleep", side_effect=sleep_outside_lock), \
+     mock.patch.object(mods, "http_open") as http:
+    http.return_value.__enter__.return_value.read1.side_effect = [b"{}", b""]
+    check("gb throttle: request completes", mods._gb_get("uncached") == {})
+check("gb throttle: all sleeps outside lock, gap observed", waits and all(waits) and clock[0] >= 100.5)
+with mock.patch.object(mods, "_gb_cache", {}), mock.patch.object(mods, "_gb_last", [0]), \
+     mock.patch.object(mods, "http_open", side_effect=TimeoutError):
+    try:
+        mods._gb_get("timeout")
+    except common.LauncherError as e:
+        check("gb timeout: readable error", "timed out" in str(e) and "12s" in str(e))
+ctx = common.JobContext()
+ctx.cancel()
+common.set_ctx(ctx)
+try:
+    with mock.patch.object(mods, "http_open") as http:
+        check("gb cancel: before network", dies(mods._gb_get, "cancelled") and not http.called)
+finally:
+    common.set_ctx(None)
+
+# Exercise the actual UI callbacks with plain variables/mocked widgets, no Tk root.
+# These callbacks need no display or installed Tk package, just widget methods.
+with mock.patch.dict(sys.modules, {"tkinter": mock.MagicMock(),
+                                  "gipsl.gui.widgets": mock.MagicMock()}):
+    from gipsl.gui.tab_mods import ModsTab
+    from gipsl.gui.app import App
+class Var:
+    def __init__(self, value=""):
+        self.value = value
+    def get(self):
+        return self.value
+    def set(self, value):
+        self.value = value
+
+tab = ModsTab.__new__(ModsTab)
+tab.app = mock.Mock()
+tab.search, tab.sort, tab.show_mature = Var(""), Var("Newest"), Var(False)
+tab.page_text, tab.info = Var(), Var()
+tab.page, tab.pages, tab.total, tab.query = 1, 3, 60, ""
+tab.results, tab.detail = [], None
+tab._list_gen = tab._detail_gen = tab._image_gen = 0
+tab._list_loading = False
+tab._selected_id = tab._detail_job = None
+tab._image_stop, tab._image_results = threading.Event(), queue.Queue()
+tab._thumbs, tab._previews = {}, {}
+tab._load_images = mock.Mock()
+for name in ("rtree", "ftree", "sort_box", "prev_btn", "next_btn", "preview_label"):
+    setattr(tab, name, mock.MagicMock())
+jobs = []
+def start(name, fn, *args, **kw):
+    job = mock.Mock(ok=True, result=None, error=None)
+    jobs.append((job, kw["on_done"], args))
+    return job
+tab.app.start_job.side_effect = start
+def finish(index, page, mid, *, ok=True):
+    job, done, args = jobs[index]
+    job.ok = ok
+    job.error = None if ok else "request timed out"
+    job.result = {"page": page, "pages": 3, "total": 60, "records": [{
+        "id": mid, "name": str(mid), "author": "author", "likes": mid,
+        "updated": 1, "mature": False}]}
+    done(job)
+
+tab.do_search()                             # oldest request
+tab.sort.set("Most liked")
+tab.do_search()                             # newer request
+check("gb UI: pending requests have loading row and paging disabled", tab._list_loading
+      and tab.prev_btn.configure.call_args.kwargs["state"] == "disabled"
+      and tab.next_btn.configure.call_args.kwargs["state"] == "disabled"
+      and any(c.kwargs.get("iid") == "loading" for c in tab.rtree.insert.call_args_list))
+finish(1, 1, 7084)
+finish(0, 1, 2)                             # old newest response arrives last
+check("gb UI: stale success cannot overwrite most liked", tab.results[0]["id"] == 7084
+      and jobs[1][2] == (1, "liked", "") and not tab._list_loading)
+finish(0, 1, 2, ok=False)
+check("gb UI: stale failure cannot replace success", "Could not" not in tab.page_text.get())
+tab.go_page(1)
+check("gb UI: requested page not committed early", tab.page == 1 and jobs[-1][2][0] == 2)
+before = len(jobs)
+tab.go_page(1)
+check("gb UI: pending paging does not queue duplicates", len(jobs) == before)
+finish(-1, 2, 7000)
+tab.go_page(-1)
+finish(-1, 1, 7084)
+check("gb UI: next then previous commits returned pages", tab.page == 1 and tab.results[0]["id"] == 7084)
+tab.search.set("amber")
+tab.do_search()
+finish(-1, 1, 5)
+tab.go_page(1)
+check("gb UI: search paging keeps query", jobs[-1][2] == (2, "liked", "amber")
+      and tab.sort_box.configure.call_args.kwargs["state"] == "disabled")
+finish(-1, 2, 6)
+tab.go_page(-1)
+finish(-1, 1, 5)
+check("gb UI: previous search page works", tab.page == 1 and "relevance" in tab.page_text.get())
+tab.go_page(1)
+finish(-1, 2, 6, ok=False)
+check("gb UI: failure clears loading with readable error, retains committed page", not tab._list_loading
+      and tab.page == 1 and "timed out" in tab.page_text.get()
+      and tab.next_btn.configure.call_args.kwargs["state"] == "disabled")
+tab._list_loading = False
+tab.results = mat
+tab.show_results()
+check("gb UI: mature thumbnails not queued by default", [r["id"] for r in tab._load_images.call_args.args[0]] == [1, 4])
+tab.show_mature.set(True)
+tab.show_results()
+check("gb UI: mature opt-in shows all records", len(tab._load_images.call_args.args[0]) == 4)
+tab.rtree.selection.return_value = ("1",)
+tab.select_result()
+detail_job, detail_done, _ = jobs[-1]
+tab.load_page(1)
+detail_done(detail_job)
+check("gb UI: paging clears details and ignores old detail callback", tab.detail is None
+      and detail_job.cancel.called and detail_job.superseded is True)
+tab._image_results.put((tab._image_gen - 1, "1", object(), object()))
+with mock.patch.dict(ModsTab._fill_images.__globals__, {"ImageTk": mock.Mock()}):
+    tab._fill_images()
+    check("gb UI: retired thumbnails never touch Tk",
+          not ModsTab._fill_images.__globals__["ImageTk"].PhotoImage.called)
+
+app = App.__new__(App)
+app.c, app.log, app.pbar, app.cancel_btn = (mock.Mock() for _ in range(4))
+app.status, app.jobs, app.tabs = Var(), [], {}
+app.refresh_all = mock.Mock()
+old, latest = mock.Mock(superseded=False), mock.Mock(superseded=False)
+old.poll.return_value, latest.poll.return_value = [], [("done", True, "latest: done")]
+old.running = True
+latest.running, latest.ok = False, True
+app.c.run_job.side_effect = [old, latest]
+old_done, latest_done = mock.Mock(), mock.Mock()
+app.start_job("old", lambda: None, on_done=old_done, replace_key="list")
+app.start_job("latest", lambda: None, on_done=latest_done, replace_key="list")
+app.pump()
+check("gb pump: latest completes despite retired job still running", app.status.get() == "latest: done"
+      and latest_done.called and not old_done.called and old.cancel.called
+      and app.cancel_btn.configure.call_args.kwargs["state"] == "disabled")
+old.poll.return_value = [("progress", 1, 2, "stale"), ("done", False, "old: cancelled")]
+old.running = False
+app.pump()
+check("gb pump: retired completion cannot overwrite status or call done", app.status.get() == "latest: done"
+      and not old_done.called and app.jobs == [])
+
 # ---------- loader state + settings
 d = new_dir()
 check("loader: not installed", not mods.loader_status(d)["ok"] and mods.loader_status(d)["missing"])
@@ -206,6 +421,7 @@ time.sleep(1.5)
 check("helper: started after the delay, its output is logged",
       len(procs) == 1 and time.time() - t0 >= 1 and any("mod loader: active in the game" in l for l in lines))
 game.kill()
+game.wait(timeout=5)
 procs2 = []
 mods.start_helper([sys.executable, "-c", "pass"], {}, game, procs2, delay=1)
 time.sleep(1.5)
