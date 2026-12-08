@@ -391,6 +391,13 @@ every packet, spawn and death is logged — large logs, for bug hunting only).
   an explicit confirmation. Installed mods remember where they came from (`<data>/mods/mods.json`), so
   *Check for updates* can flag newer uploads. Requests are few, cached for 10 minutes, and sent with a
   generic `GI-PS-Launcher/<version>` user agent.
+* **Compatibility** — after an install, or with *Check compatibility*, each mod's `[TextureOverride]`
+  hashes are compared with public hash data for the game version picked on *Play*: ✓ should apply,
+  ⚠ partly outdated, ✗ outdated, ? the data doesn't cover it. Mod files are not changed. The data is
+  downloaded at run time and cached for a week (`<data>/mods/hash-index.json`):
+  [GI-Model-Importer-Assets](https://github.com/SilentNightSound/GI-Model-Importer-Assets) and the
+  hash tables of SilentNightSound's [fix script](https://gamebanana.com/tools/16433) (read as data,
+  never run). It is not a per-version snapshot, so ✓ is a good sign, not a guarantee.
 
 Mods are third-party files and can break after a game update.
 

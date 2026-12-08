@@ -464,6 +464,7 @@ tab.app.tabs["play"].version.set("7.0.0")
 tab.results = [{"id": 1, "target_version": "7.2", "target_source": "text"}]
 tab.rows = {"outfit": {"meta": tab.results[0]}}
 tab.tree = mock.MagicMock()
+tab.compat, tab.compat_info = {}, Var()
 tab._local = None
 tab.tick()
 check("gb UI: Play 7.0 flags browser and installed rows",
@@ -496,6 +497,169 @@ old.running = False
 app.pump()
 check("gb pump: retired completion cannot overwrite status or call done", app.status.get() == "latest: done"
       and not old_done.called and app.jobs == [])
+
+# ---------- hash compatibility: ini parsing (all hashes here are made up)
+import hashlib, urllib.error
+
+d = new_dir()
+M = os.path.join(mods.mods_folder(d), "DISABLED_Outfit")      # a switched-off mod is still checked
+def put(rel, data):
+    p = os.path.join(M, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as fh:
+        fh.write(data if isinstance(data, bytes) else data.encode())
+
+put("outfit.ini", "﻿; header\r\n[textureOVERRIDEBody] ; note\r\nHash = 0xABCDEF01 ; comment\r\n"
+                  "  ; hash = 11111111\r\nvb0 = ResourceX\r\n[ShaderOverrideFace]\r\nhash = 22222222\r\n"
+                  "[ShaderOverrideX]\nhash=653c63ba4a73ca8b\n[ResourceBody]\nhash = 33333333\n"
+                  "[TextureOverrideHead]\n\thash=abcdef02\n;[TextureOverrideOld]\n;hash=44444444\n")
+put("sub/deeper/more.INI", b"[TextureOverrideA]\nhash = abcdef03\n; \xff\xfe junk\n")
+put("wide.ini", "[TextureOverrideW]\nhash = abcdef04\n".encode("utf-16"))
+put("DISABLED_variant.ini", "[TextureOverrideB]\nhash = 55555555\n")
+put("DISABLEDbackup/b.ini", "[TextureOverrideC]\nhash = 66666666\n")
+put("desktop.ini", "[TextureOverrideD]\nhash = 77777777\n")
+put("notes.txt", "[TextureOverrideE]\nhash = 88888888\n")
+check("hashes: TextureOverride only; case, comments, BOM, UTF-16, subfolders; DISABLED skipped",
+      mods.mod_hashes(M) == {"abcdef01", "abcdef02", "abcdef03", "abcdef04"})
+
+# ---------- hash compatibility: fix script parsing (never executed)
+SCRIPT = """
+import os
+raise SystemExit("the downloaded script must not run")
+oldvsnew_41 = {}
+alljson_41 = [{"old_draw_vb": "aaaa0001", "new_draw_vb": "bbbb0001", "position_vb": "cccc0001", "path": ""},
+              {"old_draw_vb": "aaaa0002", "new_draw_vb": "", "position_vb": "cccc0002", "path": ""}]
+old_vs_new = {"aaaa0003": "bbbb0003", "bbbb0003": "dddd0003", "aaaa0004": "aaaa0004"}
+old_vs_new_72 = {"Characters": {"Someone": {"aaaa0005": "bbbb0005"}}}
+old_vs_new_73 = {**old_vs_new_72, "aaaa0007": "bbbb0007"}
+remaps = {"aaaa0006": open("x")}
+"""
+MAPS = [["4.1", "4.1", {"aaaa0001": "bbbb0001"}],
+        ["3.4", "4.7", {"aaaa0003": "bbbb0003", "bbbb0003": "dddd0003"}],
+        ["7.2", "7.2", {"aaaa0005": "bbbb0005"}]]
+check("fix script: tables read per version; empty/identity rows and position hashes ignored",
+      mods.parse_fix_script(SCRIPT) == MAPS)
+
+# ---------- hash compatibility: status rules
+INDEX = {"assets": ["a0000001", "a0000002", "aaaa0001"], "maps": MAPS}
+
+
+def verdict(hashes, game="7.0.0", index=INDEX):
+    folder = tempfile.mkdtemp(dir=T)
+    with open(os.path.join(folder, "m.ini"), "w") as fh:
+        fh.write("".join(f"[TextureOverride{i}]\nhash = {h}\n" for i, h in enumerate(hashes)))
+    return mods.check_mod(folder, game, index)
+
+
+r = verdict(["a0000001", "a0000002"])
+check("compat: all hashes known -> ok", (r["status"], r["matched"], r["total"], r["fixable"]) == ("ok", 2, 2, False))
+r = verdict(["a0000001", "a0000002", "ffff0001"])
+check("compat: mostly known, rest unlisted -> ok and says so", r["status"] == "ok" and r["matched"] == 2
+      and "not in the public data" in mods.compat_text(r, "7.0.0"))
+r = verdict(["a0000001", "ffff0001", "ffff0002"])
+check("compat: mostly unlisted -> unknown", (r["status"], r["reason"]) == ("unknown", "uncovered"))
+check("compat: nothing listed -> unknown, never outdated", verdict(["ffff0001"])["status"] == "unknown")
+r = verdict(["aaaa0001", "aaaa0003"])
+check("compat: old hashes only -> outdated + fixable (a map beats a stale asset dump)",
+      (r["status"], r["outdated_hashes"], r["fixable"], r["newer"]) == ("outdated", ["aaaa0001", "aaaa0003"], True, 0))
+r = verdict(["a0000001", "a0000002", "aaaa0001"])
+check("compat: some old -> partial n/m", r["status"] == "partial" and mods.compat_label(r) == "⚠ partial 2/3"
+      and "1 of 3 hashes are outdated" in mods.compat_text(r, "7.0.0"))
+r = verdict(["bbbb0005"])
+check("compat: a 7.2 hash on 7.0 is outdated (newer game), no forward fix offered",
+      (r["status"], r["newer"], r["fixable"]) == ("outdated", 1, False)
+      and "newer game" in mods.compat_text(r, "7.0.0") and "Fixable" not in mods.compat_text(r, "7.0.0"))
+check("compat: the same hash is fine on 7.2", verdict(["bbbb0005"], "7.2.0")["status"] == "ok")
+check("compat: a hash 7.2 will replace is not proof of a match without the dump",
+      verdict(["aaaa0005"])["status"] == "unknown")
+r = verdict(["aaaa0003", "dddd0003"])
+check("compat: a chain's end beside the old hash covers it", (r["status"], r["matched"], r["total"]) == ("ok", 1, 1))
+check("compat: inside a combined table's version span it is not used", verdict(["aaaa0003"], "4.5")["status"] == "unknown")
+check("compat: no hashes / no game version / no data",
+      verdict([])["reason"] == "empty" and verdict(["a0000001"], "")["reason"] == "version"
+      and verdict(["a0000001"], index={})["reason"] == "nodata")
+
+# ---------- hash compatibility: download, cache, offline (no network)
+blob = io.BytesIO()
+with zipfile.ZipFile(blob, "w") as z:
+    z.writestr("fix.py", SCRIPT)
+blob = blob.getvalue()
+web = {"md5": hashlib.md5(blob).hexdigest(), "sha": "t1", "calls": [], "offline": False}
+
+
+def fake_get(url, limit):
+    web["calls"].append(url)
+    if web["offline"]:
+        raise urllib.error.URLError("offline")
+    if url.endswith("ProfilePage"):
+        return json.dumps({"_aFiles": [
+            {"_idRow": 9, "_sFile": "fix.zip", "_nFilesize": len(blob), "_sMd5Checksum": web["md5"],
+             "_sDownloadUrl": "https://gamebanana.com/dl/9"},
+            {"_idRow": 8, "_sFile": "fix.exe", "_nFilesize": 5, "_sDownloadUrl": "https://gamebanana.com/dl/8"}]}).encode()
+    if url == "https://gamebanana.com/dl/9":
+        return blob
+    if url == mods.ASSETS_TREE_URL:
+        return json.dumps({"sha": web["sha"], "tree": [
+            {"type": "blob", "path": "PlayerCharacterData/A B/hash.json"},
+            {"type": "blob", "path": "PlayerCharacterData/A B/x.dds"}]}).encode()
+    if url == mods.ASSETS_RAW_URL + "PlayerCharacterData/A%20B/hash.json":
+        return b'[{"root_vs": "653c63ba4a73ca8b", "ib": "A0000001", "texture_hashes": [["D", ".dds", "a0000002"]]}]'
+    raise AssertionError("unexpected URL " + url)
+
+
+d = new_dir()
+with mock.patch.object(mods, "_index_get", fake_get), contextlib.redirect_stdout(io.StringIO()):
+    index = mods.hash_index(d)
+    check("index: assets (8-hex only) + maps downloaded and cached",
+          index["assets"] == ["a0000001", "a0000002"] and index["maps"] == MAPS
+          and os.path.isfile(mods.hash_index_path(d)) and len(web["calls"]) == 4)
+    web["calls"].clear()
+    check("index: a fresh cache needs no request", mods.hash_index(d)["maps"] == MAPS and web["calls"] == [])
+    mods.hash_index(d, ttl=0)
+    check("index: unchanged sources are not downloaded again", len(web["calls"]) == 2)
+    web["offline"] = True
+    check("index: offline uses the old cache",
+          mods.hash_index(d, ttl=0)["assets"] == ["a0000001", "a0000002"])
+    e = new_dir()
+    os.makedirs(os.path.join(mods.mods_folder(e), "X"))
+    with open(os.path.join(mods.mods_folder(e), "X", "x.ini"), "w") as fh:
+        fh.write("[TextureOverrideX]\nhash = a0000001\n")
+    check("index: offline without a cache -> unknown",
+          mods.check_mods(e, "7.0.0")["X"]["reason"] == "nodata")
+    web["offline"], web["md5"] = False, "0" * 32
+    check("index: a fix script failing its md5 is not used", "maps" not in mods.hash_index(e)
+          and "checked" not in mods.hash_index(e))
+    web["md5"] = hashlib.md5(blob).hexdigest()
+    check("index: the next check completes it", mods.check_mods(e, "7.0.0")["X"]["status"] == "ok")
+check("index: https on the three data hosts only, redirects included",
+      all(mods._index_url_ok(u) for u in (mods.ASSETS_TREE_URL, mods.ASSETS_RAW_URL, "https://files.gamebanana.com/f"))
+      and not any(mods._index_url_ok(u) for u in (
+          "http://api.github.com/x", "https://evil.example/x", "https://gamebanana.com.evil.example/",
+          "https://u@gamebanana.com/", "file:///etc/passwd", "")))
+try:
+    mods._IndexRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example/")
+    check("index: redirect to another host refused", False)
+except ValueError:
+    check("index: redirect to another host refused", True)
+
+# ---------- hash compatibility: Mods tab
+tab.app.tabs["play"].version.set("7.0.0")
+tab._last_game_version = "7.0.0"
+tab.data_dir, tab.rows = e, {"X": {"name": "X", "meta": {}}}
+tab.tree.selection.return_value = ("X",)
+tab.app.start_job.side_effect = None
+tab.check_compat()
+call = tab.app.start_job.call_args
+tab.tree.set.reset_mock()
+call.kwargs["on_done"](mock.Mock(ok=True, result={"X": verdict(["a0000001"])}))
+check("compat UI: background job fills the column and the details line",
+      call.args[1] is mods.check_mods and call.args[3] == "7.0.0" and call.kwargs["replace_key"] == "mods-compat"
+      and tab.tree.set.call_args == mock.call("X", "compat", "✓")
+      and tab.compat_info.get().startswith("X: Should apply on 7.0"))
+tab.app.tabs["play"].version.set("7.2.0")
+tab.tick()
+check("compat UI: results are dropped when the game version changes", tab.compat == {}
+      and tab.compat_info.get() == "")
 
 # ---------- loader state + settings
 d = new_dir()

@@ -411,6 +411,14 @@ if built:
         time.sleep(0.05)
     check("Mods tab: lists installed mods (disabled one included) without Tk-thread I/O errors",
           list(getattr(mt, "rows", {})) == ["DISABLED_Some Mod"] and not mt.rows["DISABLED_Some Mod"]["enabled"])
+    with mock.patch("gipsl.mods.hash_index", return_value={}):
+        job = mt.check_compat()
+        end = time.time() + 10
+        while job.running and time.time() < end:
+            time.sleep(0.02)
+        a.pump()
+    check("Mods tab: compatibility check runs as a job; a mod without hashes is unknown",
+          mt.compat.get("Some Mod", {}).get("status") == "unknown")
     geo = [cl[0][0] for cl in root.geometry.call_args_list if cl[0]]
     check("Window: remembered size restored, position clamped onto the screen",
           geo and geo[-1] == "1100x760+820+40")

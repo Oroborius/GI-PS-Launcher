@@ -44,6 +44,7 @@ class ModsTab:
         self._loading = False
         self.rows = {}
         self.updates = {}            # base name -> GameBanana details of a newer upload
+        self.compat = {}             # base name -> mods.check_mod result for _last_game_version
         self.results = []            # current GameBanana page
         self.detail = None           # details of the selected result
         self.page, self.pages, self.total = 1, 1, 0
@@ -78,16 +79,21 @@ class ModsTab:
         inst = ttk.LabelFrame(f, text="Installed mods", padding=8)
         inst.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         inst.columnconfigure(0, weight=1)
-        tf, self.tree = scrolled_tree(inst, ("name", "state", "size", "for", "source", "update"),
-                                      (220, 60, 75, 75, 180, 140), height=6)
+        tf, self.tree = scrolled_tree(inst, ("name", "state", "size", "for", "compat", "source", "update"),
+                                      (200, 50, 70, 70, 105, 140, 120), height=6)
         tf.grid(row=0, column=0, sticky="nsew")
+        self.compat_info = tk.StringVar(value="")
+        WrapLabel(inst, textvariable=self.compat_info, style="Hint.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.tree.bind("<<TreeviewSelect>>", lambda ev: self.show_compat())
         bb = ttk.Frame(inst)
         bb.grid(row=0, column=1, sticky="n", padx=(6, 0))
         for text, cmd in (("Enable / disable", self.toggle_selected), ("Remove", self.remove),
                           ("Open Mods folder", self.open_folder),
                           ("Install from file...", self.install_file),
                           ("Check for updates", self.check_updates),
-                          ("Update selected", self.update_selected)):
+                          ("Update selected", self.update_selected),
+                          ("Check compatibility", self.check_compat)):
             ttk.Button(bb, text=text, command=cmd).pack(fill="x", pady=2)
 
         # ---- GameBanana
@@ -200,6 +206,11 @@ class ModsTab:
         game = self.game_version()
         if game != getattr(self, "_last_game_version", None):
             self._last_game_version = game
+            self.compat = {}                        # the results were for the other version
+            for iid in self.rows:
+                if self.tree.exists(iid):
+                    self.tree.set(iid, "compat", "")
+            self.show_compat()
             for r in self.results:
                 if self.rtree.exists(str(r["id"])):
                     self.rtree.set(str(r["id"]), "for", self.target_text(r))
@@ -226,8 +237,10 @@ class ModsTab:
                    if meta.get("gamebanana") else "")
             self.rows[m["folder"]] = m
             self.tree.insert("", "end", iid=m["folder"], values=(
-                m["name"], "on" if m["enabled"] else "off", human(m["size"]), self.target_text(meta), src,
+                m["name"], "on" if m["enabled"] else "off", human(m["size"]), self.target_text(meta),
+                mods.compat_label(self.compat[m["name"]]) if m["name"] in self.compat else "", src,
                 "update available" if m["name"] in self.updates else ""))
+        self.show_compat()
         if self.first_browse and self.app.nb.select() == str(self.frame):
             self.first_browse = False
             self.do_search()
@@ -238,6 +251,34 @@ class ModsTab:
 
     def local_job(self, name, fn, *args):
         self.app.start_job(name, fn, *args, on_done=lambda j: self.refresh())
+
+    def install_job(self, name, fn, *args):
+        """An install, followed by a compatibility check in the background."""
+        def done(j):
+            self.refresh()
+            if j.ok:
+                self.check_compat()
+        self.app.start_job(name, fn, *args, on_done=done)
+
+    # ---- compatibility
+    def check_compat(self):
+        game = self.game_version()
+
+        def done(j):
+            if j.ok and game == self.game_version():
+                self.compat = j.result
+                for iid, m in self.rows.items():
+                    if self.tree.exists(iid) and m["name"] in self.compat:
+                        self.tree.set(iid, "compat", mods.compat_label(self.compat[m["name"]]))
+                self.show_compat()
+        return self.app.start_job("mods: compatibility", mods.check_mods, self.data_dir, game,
+                                  on_done=done, replace_key="mods-compat")
+
+    def show_compat(self):
+        sel = self.selected()
+        name = mods.base_name(sel) if sel else None
+        self.compat_info.set(f"{name}: {mods.compat_text(self.compat[name], self.game_version())}"
+                             if name in self.compat else "")
 
     # ---- loader + installed mods
     def toggle(self):
@@ -278,7 +319,7 @@ class ModsTab:
                                                   ("All files", "*")])
         if p:
             name = os.path.splitext(os.path.basename(p))[0]
-            self.local_job("mods: install", mods.install_archive, self.data_dir, p, name)
+            self.install_job("mods: install", mods.install_archive, self.data_dir, p, name)
 
     def check_updates(self):
         def done(j):
@@ -304,7 +345,10 @@ class ModsTab:
         def done(j):
             if j.ok:
                 self.updates.pop(base, None)
+                self.compat.pop(base, None)
             self.refresh()
+            if j.ok:
+                self.check_compat()
         self.app.start_job("mods: update", mods.gb_update, self.data_dir, sel, True, self.game_version(), on_done=done)
 
     # ---- GameBanana
@@ -494,8 +538,8 @@ class ModsTab:
         f = next((x for x in self.detail["files"] if str(x["id"]) == sel[0]), None)
         if f is None or not self.confirm_scan(f):
             return
-        self.local_job("mods: install", mods.gb_install, self.data_dir, self.detail["id"], f["id"],
-                       True, None, self.game_version())
+        self.install_job("mods: install", mods.gb_install, self.data_dir, self.detail["id"], f["id"],
+                         True, None, self.game_version())
 
     def open_page(self):
         if self.detail and self.detail.get("url"):

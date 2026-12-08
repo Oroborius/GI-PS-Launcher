@@ -15,11 +15,12 @@ loader, which is how mods are switched off.
 No Tk in here: the GUI runs these functions as background jobs."""
 from datetime import datetime, timedelta, timezone
 
-import collections, html, json, math, os, re, shutil, stat, subprocess, threading, time, urllib.error
-import urllib.parse, urllib.request, zipfile
+import ast, collections, hashlib, html, io, json, math, os, re, shutil, stat, subprocess, threading, time
+import urllib.error, urllib.parse, urllib.request, zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .common import (archive_problems, check_cancel, confirm, die, download, extract_archive, http_open,
-                     http_request, log, md5_file, popen_hidden, rmtree)
+                     http_request, log, md5_file, popen_hidden, progress, rmtree)
 
 XXMI_URL = ("https://github.com/SpectrumQT/XXMI-Libs-Package/releases/download/v1.4.4/"
             "XXMI-PACKAGE-v1.4.4.zip")
@@ -683,16 +684,18 @@ def _target_fields(record):
     return {"target_version": version, "target_source": source}
 
 
+def _version_pair(value):
+    m = re.fullmatch(r"([1-9])\.(\d+)(?:\.\d+)?", str(value or ''))
+    return (int(m[1]), int(m[2])) if m else None
+
+
 def target_is_newer(target, game_version, source="text"):
     """Unknown game versions never warn; compare major/minor numerically. Only a version the
     mod states itself warns: a date estimate is shown but never warns (new outfits for old
     characters usually work on older game versions)."""
     if source != "text":
         return False
-    def pair(value):
-        m = re.fullmatch(r"([1-9])\.(\d+)(?:\.\d+)?", str(value or ''))
-        return (int(m[1]), int(m[2])) if m else None
-    a, b = pair(target), pair(game_version)
+    a, b = _version_pair(target), _version_pair(game_version)
     return a is not None and b is not None and a > b
 
 
@@ -837,3 +840,293 @@ def gb_update(data_dir, folder, allow_unclean=False, game_version=""):
     if f is None:
         die("GameBanana: this mod has no files")
     return gb_install(data_dir, m["gamebanana"], f["id"], allow_unclean, replace=folder, game_version=game_version)
+
+
+# ================================================================= compatibility
+# A mod applies only where its [TextureOverride] hashes exist in the game. Two public sources,
+# downloaded at run time (neither is shipped with the launcher, nothing downloaded is run):
+#   GI-Model-Importer-Assets (GPL-3.0), hash.json files: hashes the game uses
+#     https://github.com/SilentNightSound/GI-Model-Importer-Assets
+#   SilentNightSound's "Fix All Character Mods" script (CC BY-NC-ND 4.0): old -> new hash maps
+#     per game update  https://gamebanana.com/tools/16433
+# Neither is a snapshot of one game version: a hash in neither is unknown, not broken.
+ASSETS_TREE_URL = ("https://api.github.com/repos/SilentNightSound/GI-Model-Importer-Assets/"
+                   "git/trees/main?recursive=1")
+ASSETS_RAW_URL = "https://raw.githubusercontent.com/SilentNightSound/GI-Model-Importer-Assets/main/"
+FIX_TOOL_ID = 16433
+INDEX_TTL = 7 * 86400
+INI_LIMIT = 8 << 20
+_HASH_LINE = re.compile(r"\s*hash\s*=\s*(?:0x)?([0-9a-f]{8})\s*(?:[;#].*)?", re.I)
+
+
+def mod_hashes(folder):
+    """The hashes of every [TextureOverride...] section in the folder's .ini files, lowercase.
+    DISABLED files and subfolders are skipped, as the loader skips them."""
+    found = set()
+    for base, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if is_enabled(d)]
+        for name in files:
+            low = name.lower()
+            if not low.endswith(".ini") or low == "desktop.ini" or not is_enabled(name):
+                continue
+            check_cancel()
+            try:
+                with open(os.path.join(base, name), "rb") as fh:
+                    raw = fh.read(INI_LIMIT)
+            except OSError:
+                continue
+            utf16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
+            wanted = False
+            for line in raw.decode("utf-16" if utf16 else "utf-8-sig", "replace").splitlines():
+                section = SECTION_RE.match(line)
+                if section:
+                    wanted = section[1].strip().lower().startswith("textureoverride")
+                elif wanted:
+                    m = _HASH_LINE.fullmatch(line)
+                    if m:
+                        found.add(m[1].lower())
+    return found
+
+
+def _index_url_ok(url):
+    try:
+        p = urllib.parse.urlsplit(url or "")
+        host = p.hostname or ""
+        return (p.scheme == "https" and p.port in (None, 443) and not p.username and not p.password
+                and (host in ("api.github.com", "raw.githubusercontent.com", "gamebanana.com")
+                     or host.endswith(".gamebanana.com")))
+    except (ValueError, TypeError):
+        return False
+
+
+class _IndexRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _index_url_ok(newurl):
+            raise ValueError("hash data redirected to an untrusted address")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _index_get(url, limit):
+    if not _index_url_ok(url):
+        raise ValueError(f"refusing to fetch {url!r}")
+    opener = urllib.request.build_opener(_IndexRedirect())
+    with opener.open(http_request(url), timeout=GB_TIMEOUT) as response:
+        return _gb_read(response, limit, 30)
+
+
+def _is_hash(s):
+    return isinstance(s, str) and re.fullmatch(r"[0-9a-f]{8}", s) is not None
+
+
+def parse_fix_script(text):
+    """[[first version, last version, {old: new}]] from the fix script's hash tables. The
+    script is only parsed (literal values), never run."""
+    out = []
+    for node in ast.parse(text).body:
+        if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)):
+            continue
+        m = re.fullmatch(r"alljson_(\d)(\d)|old_vs_new(?:_(\d)(\d))?", node.targets[0].id)
+        if not m:
+            continue
+        major, minor = m[1] or m[3], m[2] or m[4]
+        # the table without a version number collects the fixes of 3.4 to 4.7
+        span = [f"{major}.{minor}"] * 2 if major else ["3.4", "4.7"]
+        try:
+            pairs, todo = {}, [ast.literal_eval(node.value)]
+        except (ValueError, TypeError):      # built by code: skip it, keep the other tables
+            continue
+        while todo:
+            x = todo.pop()
+            if isinstance(x, list):
+                todo.extend(x)
+            elif isinstance(x, dict):
+                for k, v in x.items():
+                    if isinstance(k, str) and k.startswith("old_"):      # {old_ib: .., new_ib: ..}
+                        k, v = v, x.get("new_" + k[4:])
+                    if isinstance(v, (dict, list)):
+                        todo.append(v)
+                    elif _is_hash(k) and _is_hash(v) and k != v:
+                        pairs[k] = v
+        if pairs:
+            out.append(span + [pairs])
+    return out
+
+
+def _fetch_maps(old):
+    d = parse_details(json.loads(_index_get(f"{GB_API}/Tool/{FIX_TOOL_ID}/ProfilePage", 1 << 20)))
+    zips = [f for f in d["files"] if f["name"].lower().endswith(".zip") and f["url"]
+            and 0 < f["size"] <= 2 << 20]
+    if not zips:
+        raise ValueError("the fix tool has no source download")
+    f = max(zips, key=lambda f: f["added"])
+    if f["id"] == old.get("maps_file") and old.get("maps"):
+        return {}
+    raw = _index_get(f["url"], 2 << 20)
+    if f["md5"] and hashlib.md5(raw).hexdigest() != f["md5"]:
+        raise ValueError("fix script: md5 mismatch")
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        scripts = [i for i in z.infolist() if i.filename.lower().endswith(".py")]
+        if len(scripts) != 1 or scripts[0].file_size > 4 << 20:
+            raise ValueError("fix script: unexpected archive")
+        maps = parse_fix_script(z.read(scripts[0]).decode("utf-8-sig", "replace"))
+    if not maps:
+        raise ValueError("fix script: no hash tables found")
+    return {"maps_file": f["id"], "maps": maps}
+
+
+def _fetch_asset(path):
+    for attempt in (1, 2):
+        try:
+            raw = _index_get(ASSETS_RAW_URL + urllib.parse.quote(path), 256 << 10)
+            return re.findall(r'"([0-9a-f]{8})"', raw.decode("utf-8", "replace").lower())
+        except (OSError, ValueError):
+            if attempt == 2:
+                raise
+
+
+def _fetch_assets(old):
+    tree = json.loads(_index_get(ASSETS_TREE_URL, 8 << 20))
+    sha = str(tree["sha"])
+    if sha == old.get("assets_sha") and old.get("assets"):
+        return {}
+    paths = [e["path"] for e in tree["tree"]
+             if e.get("type") == "blob" and str(e.get("path")).endswith("/hash.json")]
+    if tree.get("truncated") or not 0 < len(paths) <= 3000:
+        raise ValueError("unexpected asset list")
+    log(f"mods: downloading hash data ({len(paths)} small files)")
+    found = set()
+    with ThreadPoolExecutor(8) as pool:
+        jobs = [pool.submit(_fetch_asset, p) for p in paths]
+        try:
+            for n, job in enumerate(as_completed(jobs), 1):
+                check_cancel()
+                found.update(job.result())
+                progress(n, len(jobs), "hash data")
+        finally:
+            for job in jobs:
+                job.cancel()
+    return {"assets_sha": sha, "assets": sorted(found)}
+
+
+def hash_index_path(data_dir):
+    return os.path.join(mods_root(data_dir), "hash-index.json")
+
+
+def hash_index(data_dir, ttl=INDEX_TTL):
+    """{assets: [hash], maps: [[first, last, {old: new}]], ...}: cached in the data folder and
+    refreshed after ttl seconds. A source that can't be fetched keeps its cached copy, so this
+    works offline; without any copy the entries are simply missing."""
+    try:
+        with open(hash_index_path(data_dir), encoding="utf-8") as fh:
+            index = json.load(fh)
+        if not isinstance(index, dict):
+            index = {}
+    except (OSError, ValueError):
+        index = {}
+    if (index.get("assets") and index.get("maps")
+            and 0 <= time.time() - index.get("checked", 0) < ttl):
+        return index
+    fresh = True
+    for fetch in (_fetch_maps, _fetch_assets):
+        check_cancel()
+        try:
+            index.update(fetch(index))
+        except Exception as e:          # cancellation is a SystemExit and passes through
+            fresh = False
+            log(f"mods: could not refresh the hash data ({e})")
+    if fresh:
+        index["checked"] = int(time.time())
+    os.makedirs(mods_root(data_dir), exist_ok=True)
+    tmp = hash_index_path(data_dir) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(index, fh)
+    os.replace(tmp, hash_index_path(data_dir))
+    return index
+
+
+def game_hashes(index, game):
+    """For a game version (major, minor): (hashes known to exist, {hash known not to: its
+    replacement}, the subset of those that only exist in a newer game)."""
+    current, old, newer = set(index.get("assets") or ()), {}, {}
+    for first, last, pairs in sorted(index.get("maps") or (), key=lambda m: _version_pair(m[1])):
+        if _version_pair(last) <= game:         # that update already happened
+            for new in pairs.values():
+                old.pop(new, None)
+            current.update(pairs.values())
+            old.update(pairs)
+        elif game < _version_pair(first):       # still to come for this player
+            newer.update({new: was for was, new in pairs.items()})
+    outdated = {**newer, **old}
+    return current - outdated.keys(), outdated, set(newer) - set(old)
+
+
+def _latest(h, replacements):
+    seen = {h}
+    while replacements.get(h) and replacements[h] not in seen:
+        h = replacements[h]
+        seen.add(h)
+    return h
+
+
+def check_mod(folder, game_version, index):
+    """{status: ok|partial|outdated|unknown, matched, total, outdated_hashes, newer, fixable,
+    reason} for one mod folder. Only a hash listed in an update map counts against a mod."""
+    hashes = mod_hashes(folder)
+    r = {"status": "unknown", "matched": 0, "total": len(hashes), "outdated_hashes": [],
+         "newer": 0, "fixable": False, "reason": ""}
+    game = _version_pair(game_version)
+    if game is None or not hashes:
+        r["reason"] = "version" if game is None else "empty"
+        return r
+    current, outdated, newer = game_hashes(index, game)
+    stale = hashes & outdated.keys()
+    # a mod that also carries the replacement already handles both versions
+    covered = {h for h in stale if _latest(h, outdated) in hashes}
+    bad = sorted(stale - covered)
+    matched, total = len(hashes & current), len(hashes) - len(covered)
+    n_newer = len(newer.intersection(bad))
+    # fixable: a map holds the replacement of every outdated hash. Not offered for a mod made
+    # for a newer game: the fix script only updates forwards.
+    r.update(matched=matched, total=total, outdated_hashes=bad, newer=n_newer,
+             fixable=bool(bad) and not n_newer)
+    if bad:
+        r["status"] = "partial" if matched else "outdated"
+    elif matched and matched * 2 >= total:
+        r["status"] = "ok"
+    else:
+        r["reason"] = "uncovered" if index.get("assets") and index.get("maps") else "nodata"
+    return r
+
+
+def check_mods(data_dir, game_version):
+    """{mod base name: check_mod result} for every installed mod."""
+    index = hash_index(data_dir) if _version_pair(game_version) else {}
+    out = {}
+    for m in list_mods(data_dir, sizes=False):
+        check_cancel()
+        out[m["name"]] = check_mod(os.path.join(mods_folder(data_dir), m["folder"]), game_version, index)
+    return out
+
+
+def compat_label(r):
+    return {"ok": "✓", "partial": f"⚠ partial {r['matched']}/{r['total']}",
+            "outdated": "✗ outdated", "unknown": "? unknown"}[r["status"]]
+
+
+def compat_text(r, game_version):
+    """One line saying why a check_mod result is what it is."""
+    game = ".".join(str(game_version).split(".")[:2])
+    matched, total, bad = r["matched"], r["total"], len(r["outdated_hashes"])
+    if r["status"] == "unknown":
+        return {"version": "Can't tell: the game version is not known (pick one on the Play tab).",
+                "empty": "Can't tell: this mod has no TextureOverride hashes.",
+                "nodata": "Can't tell: the hash data could not be downloaded — check again when online.",
+                }.get(r["reason"], f"Can't tell: only {matched} of {total} hashes are in the "
+                                   f"public data for {game}.")
+    if r["status"] == "ok":
+        rest = "" if matched == total else " The rest are not in the public data."
+        return f"Should apply on {game}: {matched} of {total} hashes recognised.{rest}"
+    what = "Partly outdated for" if r["status"] == "partial" else "Won't apply on"
+    why = " It was made or updated for a newer game version." if r["newer"] else ""
+    fix = " Fixable with the community fix script (gamebanana.com/tools/16433)." if r["fixable"] else ""
+    return f"{what} {game}: {bad} of {total} hashes are outdated, {matched} match.{why}{fix}"
