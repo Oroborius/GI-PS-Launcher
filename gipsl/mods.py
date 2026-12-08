@@ -15,8 +15,8 @@ loader, which is how mods are switched off.
 No Tk in here: the GUI runs these functions as background jobs."""
 from datetime import datetime, timedelta, timezone
 
-import ast, collections, hashlib, html, io, json, math, os, re, shutil, stat, subprocess, threading, time
-import urllib.error, urllib.parse, urllib.request, zipfile
+import ast, collections, hashlib, html, io, json, math, os, re, shutil, stat, subprocess, tempfile, threading
+import time, urllib.error, urllib.parse, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .common import (archive_problems, check_cancel, confirm, die, download, extract_archive, http_open,
@@ -877,21 +877,28 @@ INI_LIMIT = 8 << 20
 _HASH_LINE = re.compile(r"\s*hash\s*=\s*(?:0x)?([0-9a-f]{8})\s*(?:[;#].*)?", re.I)
 
 
-def mod_hashes(folder):
+def mod_hashes(folder, incomplete=None):
     """The hashes of every [TextureOverride...] section in the folder's .ini files, lowercase.
-    DISABLED files and subfolders are skipped, as the loader skips them."""
+    DISABLED files and subfolders are skipped, as the loader skips them. incomplete: a list
+    that gets every path that could not be read to its end."""
     found = set()
-    for base, dirs, files in os.walk(folder):
+    missed = [] if incomplete is None else incomplete
+    for base, dirs, files in os.walk(folder, onerror=lambda e: missed.append(e.filename)):
         dirs[:] = [d for d in dirs if is_enabled(d)]
         for name in files:
             low = name.lower()
             if not low.endswith(".ini") or low == "desktop.ini" or not is_enabled(name):
                 continue
             check_cancel()
+            path = os.path.join(base, name)
             try:
-                with open(os.path.join(base, name), "rb") as fh:
-                    raw = fh.read(INI_LIMIT)
+                with open(path, "rb") as fh:
+                    raw = fh.read(INI_LIMIT + 1)
             except OSError:
+                missed.append(path)
+                continue
+            if len(raw) > INI_LIMIT:
+                missed.append(path)
                 continue
             utf16 = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
             wanted = False
@@ -1030,10 +1037,40 @@ def hash_index_path(data_dir):
     return os.path.join(mods_root(data_dir), "hash-index.json")
 
 
+_index_locks, _index_locks_guard = {}, threading.Lock()      # one refresh per data folder
+
+
 def hash_index(data_dir, ttl=INDEX_TTL):
     """{assets: [hash], maps: [[first, last, {old: new}]], ...}: cached in the data folder and
     refreshed after ttl seconds. A source that can't be fetched keeps its cached copy, so this
     works offline; without any copy the entries are simply missing."""
+    with _index_locks_guard:
+        lock = _index_locks.setdefault(os.path.realpath(data_dir), threading.Lock())
+    while not lock.acquire(timeout=0.1):     # a waiting job can still be cancelled
+        check_cancel()
+    try:
+        return _hash_index_locked(data_dir, ttl)
+    finally:
+        lock.release()
+
+
+def _save_index(data_dir, index):
+    """Atomic, through a temp file of its own: another launcher process may be writing too."""
+    tmp = None
+    try:
+        os.makedirs(mods_root(data_dir), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="hash-index-", suffix=".tmp", dir=mods_root(data_dir))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(index, fh)
+        os.replace(tmp, hash_index_path(data_dir))
+    except OSError as e:                     # the check works without the cache
+        log(f"mods: could not save the hash data ({e})")
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _hash_index_locked(data_dir, ttl):
     try:
         with open(hash_index_path(data_dir), encoding="utf-8") as fh:
             index = json.load(fh)
@@ -1054,11 +1091,7 @@ def hash_index(data_dir, ttl=INDEX_TTL):
             log(f"mods: could not refresh the hash data ({e})")
     if fresh:
         index["checked"] = int(time.time())
-    os.makedirs(mods_root(data_dir), exist_ok=True)
-    tmp = hash_index_path(data_dir) + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(index, fh)
-    os.replace(tmp, hash_index_path(data_dir))
+    _save_index(data_dir, index)
     return index
 
 
@@ -1088,13 +1121,15 @@ def _latest(h, replacements):
 
 def check_mod(folder, game_version, index):
     """{status: ok|partial|outdated|unknown, matched, total, outdated_hashes, newer, fixable,
-    reason} for one mod folder. Only a hash listed in an update map counts against a mod."""
-    hashes = mod_hashes(folder)
+    reason} for one mod folder. Only a hash listed in an update map counts against a mod, and
+    only when all of the mod's .ini files were read: the rest could hold the replacement."""
+    incomplete = []
+    hashes = mod_hashes(folder, incomplete)
     r = {"status": "unknown", "matched": 0, "total": len(hashes), "outdated_hashes": [],
          "newer": 0, "fixable": False, "reason": ""}
     game = _version_pair(game_version)
-    if game is None or not hashes:
-        r["reason"] = "version" if game is None else "empty"
+    if game is None or incomplete or not hashes:
+        r["reason"] = "version" if game is None else "incomplete" if incomplete else "empty"
         return r
     current, outdated, newer = game_hashes(index, game)
     stale = hashes & outdated.keys()
@@ -1138,6 +1173,7 @@ def compat_text(r, game_version):
     if r["status"] == "unknown":
         return {"version": "Can't tell: the game version is not known (pick one on the Play tab).",
                 "empty": "Can't tell: this mod has no TextureOverride hashes.",
+                "incomplete": "Can't tell: a .ini file is too large or unreadable to check completely.",
                 "nodata": "Can't tell: the hash data could not be downloaded — check again when online.",
                 }.get(r["reason"], f"Can't tell: only {matched} of {total} hashes are in the "
                                    f"public data for {game}.")

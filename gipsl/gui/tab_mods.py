@@ -80,7 +80,7 @@ class ModsTab:
         inst.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         inst.columnconfigure(0, weight=1)
         tf, self.tree = scrolled_tree(inst, ("name", "state", "size", "for", "compat", "source", "update"),
-                                      (200, 50, 70, 70, 105, 140, 120), height=6)
+                                      (200, 60, 70, 70, 105, 140, 120), height=6)
         tf.grid(row=0, column=0, sticky="nsew")
         self.compat_info = tk.StringVar(value="")
         WrapLabel(inst, textvariable=self.compat_info, style="Hint.TLabel").grid(

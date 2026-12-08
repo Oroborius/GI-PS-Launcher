@@ -677,6 +677,72 @@ try:
 except ValueError:
     check("index: redirect to another host refused", True)
 
+# ---------- hash compatibility: a file not read to its end is no evidence
+cut = tempfile.mkdtemp(dir=T)
+text = ("[TextureOverrideA]\nhash = aaaa0001\n" + "; filler\n" * 20 + "[TextureOverrideB]\nhash = bbbb0001\n")
+with open(os.path.join(cut, "big.ini"), "w", newline="") as fh:
+    fh.write(text)
+with mock.patch.object(mods, "INI_LIMIT", 60):
+    r = mods.check_mod(cut, "7.0.0", INDEX)
+with mock.patch.object(mods, "INI_LIMIT", len(text)):
+    whole = mods.check_mod(cut, "7.0.0", INDEX)
+check("compat: replacement beyond the read limit -> unknown, not outdated",
+      (r["status"], r["reason"], r["outdated_hashes"], r["fixable"]) == ("unknown", "incomplete", [], False)
+      and "too large" in mods.compat_text(r, "7.0.0"))
+check("compat: a file of exactly the limit is complete", whole["status"] == "ok")
+os.symlink(os.path.join(cut, "missing"), os.path.join(cut, "gone.ini"))
+check("compat: an unreadable .ini -> unknown", mods.check_mod(cut, "7.0.0", INDEX)["reason"] == "incomplete")
+
+# ---------- hash compatibility: overlapping checks share one cache
+running, overlap, errors = [0], [0], []
+
+
+def slow_get(url, limit):
+    if url.endswith("ProfilePage"):
+        running[0] += 1
+        overlap[0] = max(overlap[0], running[0])
+        time.sleep(0.2)
+        running[0] -= 1
+    return fake_get(url, limit)
+
+
+def refresh_in_thread(folder):
+    try:
+        mods.hash_index(folder)
+    except BaseException as e:
+        errors.append(e)
+
+
+import time
+d = new_dir()
+web["calls"].clear()
+with mock.patch.object(mods, "_index_get", slow_get), contextlib.redirect_stdout(io.StringIO()):
+    threads = [threading.Thread(target=refresh_in_thread, args=(d,)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+with open(mods.hash_index_path(d)) as fh:
+    saved = json.load(fh)
+check("index: overlapping checks refresh one at a time and download once",
+      errors == [] and overlap[0] == 1 and len(web["calls"]) == 4 and saved["maps"] == MAPS)
+os.mkdir(mods.hash_index_path(d) + ".tmp")      # another writer's temp name must not matter
+with mock.patch.object(mods, "_index_get", fake_get), contextlib.redirect_stdout(io.StringIO()):
+    mods.hash_index(d, ttl=0)
+check("index: each save uses its own temp file and leaves none",
+      [n for n in os.listdir(mods.mods_root(d)) if n.startswith("hash-index-")] == [])
+
+waiting = common.JobContext()
+waiting.cancelled.set()
+held = mods._index_locks[os.path.realpath(d)]
+held.acquire()
+common.set_ctx(waiting)
+try:
+    check("index: a job waiting for another refresh can be cancelled", dies(mods.hash_index, d))
+finally:
+    common.set_ctx(None)
+    held.release()
+
 # ---------- hash compatibility: Mods tab
 tab.app.tabs["play"].version.set("7.0.0")
 tab._last_game_version = "7.0.0"
