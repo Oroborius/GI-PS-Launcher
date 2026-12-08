@@ -101,18 +101,23 @@ p1 = mods.patch_d3dx_ini(STOCK)
 sec = p1.split("[Include]")[0]
 check("ini: [Loader] keys set", all(x in sec for x in (
     "loader = gipsl-modloader.exe", "target = GenshinImpact.exe", "require_admin = false")))
-check("ini: launch emptied, commented line and other keys kept", "\r\nlaunch =\r\n" in sec
+check("ini: launch removed, commented line and other keys kept",
+      not any(l.startswith("launch") for l in sec.splitlines())
       and ";launch = old" in sec and "module = d3d11.dll" in sec and "namespace = x" in p1)
+old = p1.replace("require_admin = false\r\n", "require_admin = false\r\nlaunch =\r\n")
+check("ini: the blank launch key an older launcher wrote is removed",
+      old != p1 and mods.patch_d3dx_ini(old) == p1)
 check("ini: idempotent", mods.patch_d3dx_ini(p1) == p1)
 check("ini: CRLF kept", "\n" not in p1.replace("\r\n", ""))
 bare = mods.patch_d3dx_ini("[Hunting]\nx = 1\n")
-check("ini: no [Loader] section gets one", bare.startswith("[Loader]\n") and "launch =" in bare
-      and mods.patch_d3dx_ini(bare) == bare)
+check("ini: no [Loader] section gets one", bare.startswith("[Loader]\n") and "target =" in bare
+      and "launch" not in bare and mods.patch_d3dx_ini(bare) == bare)
 sparse = mods.patch_d3dx_ini("[Loader]\nmodule = d3d11.dll\n\n[Include]\ny = 2\n")
 check("ini: missing keys added inside the section", sparse.index("target = GenshinImpact.exe")
       < sparse.index("[Include]") and mods.patch_d3dx_ini(sparse) == sparse)
-dup = mods.patch_d3dx_ini("[Loader]\nlaunch = a\nlaunch = b\n")
-check("ini: duplicate keys collapse", dup.count("launch") == 1)
+dup = mods.patch_d3dx_ini("[Loader]\ntarget = a\ntarget = b\nlaunch = a\n Launch=b\n")
+check("ini: duplicate keys collapse, every launch line goes",
+      dup.count("target") == 1 and "aunch" not in dup)
 
 # ---------- names
 check("name: enable/disable", mods.folder_name("Foo", False) == "DISABLED_Foo"
@@ -769,7 +774,7 @@ check("settings: mods off by default", DEFAULTS["mods"] == {"enabled": False})
 check("launch_info: failure -> None (game still starts)", (lambda: [
     setattr(mods, "ensure_loader", lambda *a, **k: mods.die("no network")), mods.launch_info(d)][-1])() is None)
 
-# ---------- helper start: after the delay, output to the log, stopped with the game
+# ---------- helper start: when the game process appears (+ delay), output to the log
 import subprocess, time
 from gipsl import common
 lines = []
@@ -779,19 +784,73 @@ game = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
 env = mods.helper_env({"A": "1"}, {"loader": "L", "importer": "I"}, lambda p: "Z:" + p)
 check("helper env: DLL paths + game exe", env["GIPSL_LOADER_DLL"] == "Z:L" and env["GIPSL_IMPORTER_DLL"] == "Z:I"
       and env["GIPSL_GAME_EXE"] == "GenshinImpact.exe" and env["A"] == "1")
-mods.start_helper([sys.executable, "-c", "print('mod loader: active in the game', flush=True)"], env, game,
-                  procs, delay=1)
+mods.start_helper([sys.executable, "-c", "print('mod loader: HookLibrary failed: 400', flush=True)"], env,
+                  game, procs, delay=1)
 time.sleep(0.3)
 check("helper: not started before the delay", procs == [])
 time.sleep(1.5)
 check("helper: started after the delay, its output is logged",
-      len(procs) == 1 and time.time() - t0 >= 1 and any("mod loader: active in the game" in l for l in lines))
+      len(procs) == 1 and time.time() - t0 >= 1 and "mod loader: HookLibrary failed: 400" in lines)
 game.kill()
 game.wait(timeout=5)
 procs2 = []
 mods.start_helper([sys.executable, "-c", "pass"], {}, game, procs2, delay=1)
 time.sleep(1.5)
 check("helper: not started when the game already exited", procs2 == [])
+
+say = [sys.executable, "-c", "print('mod loader: active in the game', flush=True)"]
+
+
+def run_helper(secs, **kw):
+    del lines[:]
+    g = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    got = []
+    mods.start_helper(say, env, g, got, **kw)
+    time.sleep(secs)
+    return g, got
+
+
+check("delay: the helper starts at once by default", mods.HELPER_DELAY == 0
+      and mods.helper_delay({"enabled": True}, {}) == 0)
+check("delay: env over setting over default", mods.helper_delay({"delay": 3}, {}) == 3
+      and mods.helper_delay({"delay": 3}, {"GIPSL_MOD_DELAY": "1.5"}) == 1.5
+      and mods.helper_delay({"delay": "2"}, {"GIPSL_MOD_DELAY": ""}) == 2)
+del lines[:]
+check("delay: bad values are ignored with a warning",
+      mods.helper_delay({"delay": -1}, {"GIPSL_MOD_DELAY": "soon"}) == 0
+      and mods.helper_delay({"delay": [1]}, {"GIPSL_MOD_DELAY": "nan"}) == 0 and len(lines) == 4)
+
+seen = []
+g, got = run_helper(0.4, game_seen=lambda: bool(seen))
+check("helper: waits for the game process", got == [])
+seen.append(1)
+time.sleep(0.6)
+check("helper: started when the game process appears, then reported active",
+      len(got) == 1 and "mod loader: active in the game" in lines)
+g.kill()
+g, got = run_helper(1.0, game_seen=lambda: False, detect_timeout=0.2)
+check("helper: started anyway when the game process is not seen, not claimed active",
+      len(got) == 1 and any("was not seen" in l for l in lines)
+      and "mod loader: active in the game" not in lines and any("possibly late" in l for l in lines))
+g.kill()
+g, got = run_helper(1.2, delay=0.3)
+check("helper: after a delay the log does not claim it is active", len(got) == 1
+      and "mod loader: active in the game" not in lines and any("0.3 s late" in l for l in lines))
+g.kill()
+
+from gipsl import runtime_linux
+fake = new_dir()
+for pid, cmdline in (("11", b"c:\\windows\\system32\\steam.exe\0Z:\\g\\GenshinImpact.exe\0"),
+                     ("12", b"Z:\\g\\GenshinImpact.exe\0\0")):
+    os.makedirs(os.path.join(fake, pid))
+    with open(os.path.join(fake, pid, "cmdline"), "wb") as fh:
+        fh.write(cmdline)
+check("detect: the game process by its own name, not as an argument",
+      runtime_linux._has_process("Z:\\g\\GenshinImpact.exe", fake)
+      and not runtime_linux._has_process("Z:\\other\\GenshinImpact.exe", fake))
+os.remove(os.path.join(fake, "12", "cmdline"))
+check("detect: steam.exe alone is not the game",
+      not runtime_linux._has_process("Z:\\g\\GenshinImpact.exe", fake))
 
 shutil.rmtree(T, ignore_errors=True)
 print(f"\n{ok} passed, {fail} failed")

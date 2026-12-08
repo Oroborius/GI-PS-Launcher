@@ -34,7 +34,7 @@ def launch_windows(game, dry_run=False, wait=True, mods=None, procs=None):
     if mods and procs is not None:
         from . import mods as mods_mod
         mods_mod.start_helper([mods["helper"]], mods_mod.helper_env(os.environ, mods), p, procs,
-                              cwd=os.path.dirname(mods["helper"]))
+                              cwd=os.path.dirname(mods["helper"]), delay=mods.get("delay", 0))
     if not wait:
         return 0
     rc = p.wait()

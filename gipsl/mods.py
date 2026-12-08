@@ -33,14 +33,21 @@ HELPER_URL = ("https://github.com/Oroborius/GI-PS-Launcher/releases/download/"
 HELPER_SHA256 = "94bc840682329f8cb67b44d4eb825b50bf007326cdf9f153f8ef4aea1e40d296"
 HELPER_NAME = "gipsl-modloader.exe"
 GAME_EXE = "GenshinImpact.exe"
-HELPER_DELAY = 6                  # seconds after the game starts (earlier breaks its start)
+# The helper starts as soon as the game process exists: its hook has to be set before the game
+# opens its first window, because the importer must be there before the Direct3D device is made
+# (later and no mod applies). Not before the launch: under Wine the game fails to start when
+# something else started the prefix first.
+HELPER_DELAY = 0                  # extra seconds after the game process appeared (see helper_delay)
+DETECT_TIMEOUT = 5                # start the helper anyway when the game process is not seen
 DISABLED = "DISABLED"
 MAX_UNPACKED = 4 << 30            # refuse archives that unpack to more than this
 MAX_FILES = 50000
 
 # [Loader] keys of the package's d3dx.ini that point the importer at our helper
-LOADER_INI = (("loader", HELPER_NAME), ("target", GAME_EXE), ("require_admin", "false"),
-              ("launch", ""))
+LOADER_INI = (("loader", HELPER_NAME), ("target", GAME_EXE), ("require_admin", "false"))
+# ... and the keys taken out of it: the launcher starts the game itself, and the importer reports
+# a blank "launch =" as a parse error
+LOADER_DROP = ("launch",)
 
 
 # ================================================================= layout
@@ -89,8 +96,9 @@ SECTION_RE = re.compile(r'^\s*\[([^\]]*)\]\s*(?:[;#].*)?$')
 
 
 def patch_d3dx_ini(text):
-    """Point the package's [Loader] section at our helper (LOADER_INI), keeping everything
-    else (line endings included). Idempotent: patching patched text returns it unchanged."""
+    """Point the package's [Loader] section at our helper (LOADER_INI) and remove LOADER_DROP,
+    keeping everything else (line endings included). Idempotent: patching patched text returns
+    it unchanged."""
     nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith(("\n", "\r")):
@@ -110,8 +118,14 @@ def patch_d3dx_ini(text):
         start, end = 0, 1
     elif end is None:
         end = len(lines)
+    for key in LOADER_DROP:
+        pat = re.compile(r'^\s*' + re.escape(key) + r'\s*=', re.I)
+        for i in reversed(range(start + 1, end)):
+            if pat.match(lines[i]):
+                del lines[i]
+                end -= 1
     for key, val in LOADER_INI:
-        new = (f"{key} = {val}" if val else f"{key} =") + nl
+        new = f"{key} = {val}{nl}"
         pat = re.compile(r'^\s*' + re.escape(key) + r'\s*=', re.I)
         hits = [i for i in range(start + 1, end) if pat.match(lines[i])]
         if hits:
@@ -289,16 +303,59 @@ def helper_env(env, info, to_native=lambda p: p):
                 GIPSL_GAME_EXE=info.get("game_exe") or GAME_EXE)
 
 
-def start_helper(cmd, env, game_proc, procs, cwd=None, delay=HELPER_DELAY):
-    """Start the helper `delay` seconds after the game was launched (earlier breaks the
-    game's start) and keep it running for the session; its output goes to the launcher log.
-    The caller stops everything in procs when the game exits."""
+def helper_delay(conf=None, environ=None):
+    """Extra seconds between the game process appearing and the helper starting: the
+    GIPSL_MOD_DELAY environment variable, else the "delay" key of the "mods" settings, else
+    HELPER_DELAY. A value that is not a number from 0 to 600 is ignored with a warning."""
+    environ = os.environ if environ is None else environ
+    for name, val in (("GIPSL_MOD_DELAY", environ.get("GIPSL_MOD_DELAY")),
+                      ('the "delay" mods setting', (conf or {}).get("delay"))):
+        if val is None or val == "":
+            continue
+        try:
+            n = float(val)
+        except (TypeError, ValueError):
+            n = -1
+        if 0 <= n <= 600:
+            return n
+        log(f"mods: ignoring {name} = {val!r} (seconds from 0 to 600)")
+    return HELPER_DELAY
+
+
+ACTIVE_LINE = "mod loader: active in the game"          # printed by the helper (helper.c)
+
+
+def start_helper(cmd, env, game_proc, procs, cwd=None, delay=HELPER_DELAY, game_seen=None,
+                 detect_timeout=DETECT_TIMEOUT):
+    """Call right after the game was launched. Starts the helper once game_seen() says the game
+    process exists (None: it already does), plus `delay` seconds, and keeps it running for the
+    session; its output goes to the launcher log. The caller stops everything in procs when
+    the game exits.
+
+    The helper prints ACTIVE_LINE only after it found the importer loaded in the game. After a
+    late start (an extra delay, or the game process never seen) that does not mean mods apply,
+    so the log does not call it active."""
+    def gone():
+        return game_proc is not None and game_proc.poll() is not None
+
+    def wait(seconds, until=lambda: False):
+        end = time.time() + seconds
+        while not gone():
+            if until():
+                return True
+            if time.time() >= end:
+                break
+            time.sleep(0.05)
+        return False
+
     def run():
-        t = time.time() + delay
-        while time.time() < t:
-            if game_proc is not None and game_proc.poll() is not None:
-                return
-            time.sleep(0.25)
+        late = f'{delay:g} s late (GIPSL_MOD_DELAY / the "delay" mods setting)' if delay else ""
+        if game_seen is not None and not wait(detect_timeout, game_seen) and not gone():
+            log("mods: the game process was not seen — starting the mod loader helper now")
+            late = late or "possibly late (the game process was not seen)"
+        wait(delay)
+        if gone():
+            return
         try:
             p = popen_hidden(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -309,7 +366,10 @@ def start_helper(cmd, env, game_proc, procs, cwd=None, delay=HELPER_DELAY):
         log("mods: mod loader helper started")
         for line in iter(p.stdout.readline, b""):
             line = line.decode("utf-8", "replace").strip()
-            if line:
+            if line == ACTIVE_LINE and late:
+                log(f"mods: mod loader loaded into the game, {late}: mods apply only if F12 "
+                    f"shows the mod guide there")
+            elif line:
                 log(line)
         log(f"mods: mod loader helper exited (code {p.wait()})")
     threading.Thread(target=run, daemon=True, name="modloader").start()

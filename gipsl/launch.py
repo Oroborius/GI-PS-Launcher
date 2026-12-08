@@ -223,6 +223,8 @@ def launch(settings, version, pid, dispatch=None, dry_run=False, wait=300, osnam
         if (settings["mods"] or {}).get("enabled") and not dry_run:
             from . import mods as mods_mod
             mods = mods_mod.launch_info(settings.data_dir)      # None (+ a warning) on failure
+            if mods:
+                mods["delay"] = mods_mod.helper_delay(settings["mods"])
         if osname == "linux":
             from .runtime_linux import launch_linux
             rt = dict(profiles.linux_runtime(settings, pid))

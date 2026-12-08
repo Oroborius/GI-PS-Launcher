@@ -279,13 +279,29 @@ def start_fpsunlock(wine, env, tool, fps, game_proc, procs, delay=20):
     threading.Thread(target=run, daemon=True, name="fpsunlock").start()
 
 
-def start_modloader(wine, env, mods, game_proc, procs):
-    """Starts the mod loader helper in the game's prefix a few seconds after the game was
-    launched (see mods.start_helper); it stays up for the session."""
+def _has_process(argv0, proc="/proc"):
+    """Whether a process runs under this name (Wine names a process by its Windows path)."""
+    want = os.fsencode(argv0).lower()
+    for pid in os.listdir(proc):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as fh:
+                if fh.read(4096).split(b"\0")[0].lower() == want:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def start_modloader(wine, env, mods, exe, game_proc, procs):
+    """Starts the mod loader helper in the game's prefix as soon as the game process (exe, its
+    Windows path) exists (see mods.start_helper); it stays up for the session."""
     from . import mods as mods_mod
     win = lambda p: "Z:" + p.replace("/", "\\")
     mods_mod.start_helper([wine, mods["helper"]], mods_mod.helper_env(env, mods, win), game_proc,
-                          procs, cwd=os.path.dirname(mods["helper"]))
+                          procs, cwd=os.path.dirname(mods["helper"]),
+                          delay=mods.get("delay", 0), game_seen=lambda: _has_process(exe))
 
 
 def launch_linux(game, rt, procs, logs, dry_run=False):
@@ -358,7 +374,7 @@ def launch_linux(game, rt, procs, logs, dry_run=False):
         if rt.get("fps_unlock") and rt.get("fpsunlock_exe"):
             start_fpsunlock(wine, env, rt["fpsunlock_exe"], rt["fps_unlock"], p, procs)
         if rt.get("mods"):
-            start_modloader(wine, env, rt["mods"], p, procs)
+            start_modloader(wine, env, rt["mods"], exe, p, procs)
         try:
             while p.poll() is None:
                 time.sleep(0.5)

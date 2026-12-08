@@ -378,10 +378,13 @@ every packet, spawn and death is logged — large logs, for bug hunting only).
 *Mods* tab (off by default): installs an optional mod loader and manages mods for the game.
 
 * **Enable mods** — when on, a launch prepares the loader (downloaded once, sha256-checked, into
-  `<data>/mods/`) and starts a small helper about 6 seconds after the game starts; it stays up for the
+  `<data>/mods/`) and starts a small helper as soon as the game process appears; it stays up for the
   session and its output goes to the launcher log. If the loader can't be prepared, a warning is
   logged and the game starts anyway. Nothing is written into the game folder or the Wine prefix.
   Linux runs the helper in the game's prefix; on Windows it runs natively.
+  The loader has to be in the game before it creates its graphics device, so it normally starts at
+  once. To start it later, set the `GIPSL_MOD_DELAY` environment variable (seconds), or add
+  `"delay": <seconds>` to `"mods"` in `settings.json`; too late and no mod applies (F12 does nothing).
 * **Installed mods** — the folders in `<data>/mods/gimi/Mods/`. Disabling renames a folder with a
   `DISABLED_` prefix (the loader ignores those); *Remove* moves a mod to `<data>/mods/trash/`.
   *Install from file...* takes `.zip` (and `.7z`/`.rar` through 7-Zip); unsafe archives (absolute
