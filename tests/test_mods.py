@@ -224,6 +224,41 @@ with mock.patch.object(mods, "gb_details", return_value=newer), \
         mods.gb_install(new_dir(), 5, 9, True, game_version=game)
         check(f"no target warning for game {game!r}", not ask.called)
 
+# The whole page text is read, not just the shown part.
+long = {"_sName": "Outfit", "_sDescription": "A short subtitle", "_tsDateUpdated": stamp("2026-08-13"),
+        "_sText": "<p>" + "words " * 200 + "<b>Updated for 7.2</b></p>"}
+check("target: stated past the shown length, below a subtitle", mods.mod_target_version(long) == ("7.2", "text")
+      and mods.parse_details(long)["target_version"] == "7.2")
+
+
+# An install goes by the chosen file, not by the highest version among the page's downloads.
+def downloads(title):
+    return mods.parse_details({"_idRow": 5, "_sName": title, "_tsDateUpdated": stamp("2026-11-05"), "_aFiles": [
+        {"_idRow": i, "_sFile": n, "_sDownloadUrl": f"https://gamebanana.com/dl/{i}", "_sAvResult": "clean"}
+        for i, n in ((9, "Outfit_for_7.0.zip"), (10, "Outfit_for_7.2.zip"), (11, "Outfit.zip"))]})
+
+
+def targets(page):
+    return [(f["target_version"], f["target_source"]) for f in page["files"]]
+
+
+two = downloads("Outfit")
+check("target: the page counts all files; an unmarked file never borrows another's name (date)",
+      (two["target_version"], two["target_source"]) == ("7.2", "text")
+      and targets(two) == [("7.0", "text"), ("7.2", "text"), ("7.2", "date")])
+check("target: file name first, then the page text", targets(downloads("Outfit for 6.6")) ==
+      [("7.0", "text"), ("7.2", "text"), ("6.6", "text")])
+with mock.patch.object(mods, "gb_details", return_value=two), \
+     mock.patch.object(mods, "confirm", return_value=False) as ask, \
+     mock.patch.object(mods, "download", side_effect=lambda url, dest: shutil.copyfile(v1, dest)):
+    d70 = new_dir()
+    mods.gb_install(d70, 5, 9, True, game_version="7.0.0")
+    meta = mods.list_mods(d70)[0]["meta"]
+    check("install 7.0 file beside a 7.2 one: no warning, 7.0 stored",
+          not ask.called and (meta["target_version"], meta["target_source"]) == ("7.0", "text"))
+    check("install the 7.2 file: warns", dies(mods.gb_install, new_dir(), 5, 10, True, game_version="7.0.0")
+          and "7.2" in ask.call_args.args[0])
+
 # ---------- GameBanana parsing (fixtures captured from the live API, trimmed)
 FIX = os.path.join(HERE, "fixtures", "gamebanana")
 idx = mods.parse_listing(json.load(open(os.path.join(FIX, "index.json"))))

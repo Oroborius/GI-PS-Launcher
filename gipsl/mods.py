@@ -630,10 +630,36 @@ GENSHIN_RELEASES = {
     "7.0": "2026-08-12", "7.1": "2026-09-23", "7.2": "2026-11-04",
 }
 _GAME_VERSION = re.compile(r"(?<![\d.])([1-9])\.([0-9x])(?!\d|\.\d|[a-z])", re.I)
+TARGET_TEXT_LIMIT = 64 << 10      # characters of a page text that version detection reads
 
 
-def mod_target_version(record_or_details):
+def _stated_version(texts, titled=False):
+    """The game version the texts state, or ''. titled: texts[0] is the mod's title."""
+    explicit, contextual = [], []
+    for i, value in enumerate(texts):
+        # the whole text, not the shortened one that is shown
+        text = _plain(str(value or '')[:TARGET_TEXT_LIMIT], TARGET_TEXT_LIMIT).lower().replace("_", " ")
+        for m in _GAME_VERSION.finditer(text):
+            v = (int(m[1]), 0 if m[2] == 'x' else int(m[2]))
+            before, after = text[max(0, m.start() - 200):m.start()], text[m.end():m.end() + 200]
+            if (re.search(r"\b(?:for|compatible with|works with)\s+v?$", before)
+                    or re.match(r"\s*(?:data|compatibility)\b", after)):
+                explicit.append(v)
+            elif (re.search(r"\b(?:genshin(?: impact)?|gi|update|patch|fix)\s*[-: ]*v?$", before)
+                  or re.match(r"\s*[-: ]*(?:update|patch|fix)\b", after)
+                  or (titled and i == 0 and before.rfind('(') > before.rfind(')')
+                      and ')' in after)):
+                contextual.append(v)
+    hits = explicit or contextual
+    return '.'.join(map(str, max(hits))) if hits else ''
+
+
+def mod_target_version(record_or_details, file_name=None):
     """Return (X.Y, text/date) or ('', ''). Accept raw API or parsed records.
+
+    file_name: the one download being installed. Its name wins, then the page's own text,
+    then the date; the names of other downloads are ignored. Without it (browsing), all
+    file names count together with the page text.
 
     Explicit 'for X.Y' / 'X.Y data' compatibility beats other contextual numbers:
     Adventure Map+ '7.2 (7.0 data)' targets 7.0, not its own 7.2 release.
@@ -642,34 +668,24 @@ def mod_target_version(record_or_details):
     Date fallback is an estimate using the official update day in UTC+8.
     """
     r = record_or_details
-    if (r.get('target_source') in ('text', 'date')
+    if (file_name is None and r.get('target_source') in ('text', 'date')
             and _GAME_VERSION.fullmatch(str(r.get('target_version', '')))):
         return r['target_version'], r['target_source']
     name = r.get('_sName') or r.get('name') or r.get('title') or ''
     # Index/Search/ProfilePage expose _sVersion (the mod's release), but no
     # separate game-version/compatibility field in the live API (2026-12-07).
+    # _sDescription is the short subtitle, _sText the page body.
     texts = [name, r.get('_sVersion') or r.get('version') or '',
-             r.get('_sDescription') or r.get('description') or r.get('_sText') or '']
-    files = r.get('_aFiles') or r.get('files') or []
-    texts += [f.get('_sFile') or f.get('name') or '' for f in files if isinstance(f, dict)]
-    explicit, contextual = [], []
-    for i, value in enumerate(texts):
-        text = _plain(value, 400).lower().replace("_", " ")
-        for m in _GAME_VERSION.finditer(text):
-            v = (int(m[1]), 0 if m[2] == 'x' else int(m[2]))
-            before, after = text[:m.start()], text[m.end():]
-            if (re.search(r"\b(?:for|compatible with|works with)\s+v?$", before)
-                    or re.match(r"\s*(?:data|compatibility)\b", after)):
-                explicit.append(v)
-            elif (re.search(r"\b(?:genshin(?: impact)?|gi|update|patch|fix)\s*[-: ]*v?$", before)
-                  or re.match(r"\s*[-: ]*(?:update|patch|fix)\b", after)
-                  or (i == 0 and before.rfind('(') > before.rfind(')')
-                      and ')' in after)):
-                contextual.append(v)
-    hits = explicit or contextual
-    if hits:
-        return '.'.join(map(str, max(hits))), 'text'
-    ts = (r.get('_tsDateUpdated') or r.get('_tsDateModified') or r.get('updated')
+             r.get('_sDescription') or r.get('description') or '', r.get('_sText') or '']
+    if file_name is None:
+        files = r.get('_aFiles') or r.get('files') or []
+        texts += [f.get('_sFile') or f.get('name') or '' for f in files if isinstance(f, dict)]
+        stated = _stated_version(texts, titled=True)
+    else:
+        stated = _stated_version([file_name]) or _stated_version(texts, titled=True)
+    if stated:
+        return stated, 'text'
+    ts =(r.get('_tsDateUpdated') or r.get('_tsDateModified') or r.get('updated')
           or r.get('_tsDateAdded') or r.get('added'))
     try:
         day = datetime.fromtimestamp(float(ts), timezone(timedelta(hours=8))).date().isoformat()
@@ -679,8 +695,8 @@ def mod_target_version(record_or_details):
     return (live[-1], 'date') if live else ('', '')
 
 
-def _target_fields(record):
-    version, source = mod_target_version(record)
+def _target_fields(record, file_name=None):
+    version, source = mod_target_version(record, file_name)
     return {"target_version": version, "target_source": source}
 
 
@@ -742,7 +758,7 @@ def gb_list(page=1, sort="newest", query=""):
 
 
 def _plain(htmltext, limit=400):
-    t = html.unescape(re.sub(r"<[^>]*>", " ", str(htmltext or "")))
+    t = html.unescape(re.sub(r"<[^<>]*>", " ", str(htmltext or "")))   # linear on stray '<'
     return _clean(re.sub(r"\s+([.,;:])", r"\1", re.sub(r"\s+", " ", t)), limit)
 
 
@@ -759,7 +775,8 @@ def parse_details(data, mod_id=0):
                       "url": url if _gb_url_ok(url) else "", "size": _int(f.get("_nFilesize")),
                       "md5": _clean(f.get("_sMd5Checksum"), 32).lower(),
                       "av": av or "not scanned", "clean": av == "clean",
-                      "added": _int(f.get("_tsDateAdded"))})
+                      "added": _int(f.get("_tsDateAdded")),
+                      **_target_fields(data, _clean(f.get("_sFile"), 300))})
     mid = _int(data.get("_idRow")) or mod_id
     url = data.get("_sProfileUrl")
     return {"id": mid, "name": _clean(data.get("_sName")), "version": _clean(data.get("_sVersion"), 40),
@@ -784,9 +801,10 @@ def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None, gam
         die("GameBanana: that file is not available any more")
     if not f["clean"] and not allow_unclean:
         die(f"{f['name']}: GameBanana's scan result is '{f['av']}' — not installing without confirmation")
-    if target_is_newer(d.get("target_version"), game_version, d.get("target_source")):
+    # the chosen file's own target: another download of the page may be for another version
+    if target_is_newer(f.get("target_version"), game_version, f.get("target_source")):
         game = '.'.join(game_version.split('.')[:2])
-        if not confirm(f"Made for {d['target_version']}, your game is {game}; install anyway?", False):
+        if not confirm(f"Made for {f['target_version']}, your game is {game}; install anyway?", False):
             die("Mod installation cancelled")
     if f["size"] > 2 << 30:
         die(f"{f['name']} is {f['size'] >> 20} MiB — too large for a mod")
@@ -805,8 +823,8 @@ def gb_install(data_dir, mod_id, file_id, allow_unclean=False, replace=None, gam
                                meta={"gamebanana": d["id"], "file": f["id"], "file_name": f["name"],
                                      "title": d["name"], "version": d["version"],
                                      "updated": d["updated"], "url": d["url"],
-                                     "target_version": d["target_version"],
-                                     "target_source": d["target_source"]})
+                                     "target_version": f.get("target_version", ""),
+                                     "target_source": f.get("target_source", "")})
     finally:
         try:
             os.remove(dest)
